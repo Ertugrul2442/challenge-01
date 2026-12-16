@@ -13,11 +13,9 @@ Sistem yalnızca konum kestirimi (seyrüsefer) yapar; hedef tespiti, hedefleme y
 ## Donanım düzeneği
 
 - **Kart:** T3 Gemstone O1 (TI AM67A).
-- **Kamera:** [seçilecek; belgede kaplaması bulunan IMX219 (MIPI CSI)] aşağı bakacak şekilde.
+- **Kamera:** aşağı bakan kamera (canlı demo düzeneği için). `test-seti/` ile değerlendirme kamera gerektirmez.
 - **Kart üstü sensörler:** ICM-20948 IMU (yön), LPS22DF barometre (irtifa → görüntünün yerdeki genişliği).
 - **Harita:** SWISSIMAGE ortofotosu, 2×2 km, 0,5 m/piksel; haritanın noktaları bilgisayarda bir kez çıkarılıp karta dosya olarak yüklenir.
-
-![Düzenek](docs/duzenek.jpg)
 
 ## Kurulum ve çalıştırma
 
@@ -26,11 +24,15 @@ Referans ortam: T3 Gemstone OS Minimal v2026.1 (Ubuntu 22.04) + t3-gem-o1-edgeai
 Kurulum tamamlandıktan sonra uygulama internet bağlantısı olmadan çalışmalıdır.
 
 ```bash
-# Kurulum (requirements.txt, apt.txt, varsa model dosyalarının indirilmesi ve kurulum.sh)
-[komutlar]
+# Kurulum: yalnız OpenCV kurulur. numpy ve onnxruntime (TIDL sağlayıcılı) referans ortamda hazırdır ve bilerek
+# değiştirilmez. Model, derlenmiş hızlandırıcı dosyaları ve harita noktaları model/ altında, indirme gerekmez.
+pip install -r requirements.txt
 
-# Uygulamayı çalıştırma
-[komut]
+# Uygulamayı çalıştırma (kartta, takım klasöründe; hızlandırıcı için root + Edge AI ortamı gerekir)
+sudo su
+source /opt/t3-edgeai-env
+python3 src/konum.py --test-seti test-seti --cikti /tmp/sahin      # -> /tmp/sahin/tahminler.csv
+python3 src/puanla.py --test-seti test-seti --cikti /tmp/sahin     # -> /tmp/sahin/sonuc.json
 
 # test-seti/ ile değerlendirme (repo kök dizininden; degerlendir.sh'ı çalıştırır)
 sudo python3 olcum/calistir.py --takim sahin
@@ -40,14 +42,32 @@ sudo python3 olcum/calistir.py --takim sahin
 
 - **Mimari:** XFeat (öğrenilmiş nokta bulucu ve tanımlayıcı), giriş 1×1×1024×1024 gri görüntü. Çıktılar: her 8×8 hücre için 64 boyutlu tanım, nokta olasılıkları (65 kanal) ve güvenilirlik haritası.
 - **Model biçimi:** ONNX → TIDL (8 bit) derlenmiş çıktı.
-- **Model dosyaları:** [`model/` altında]
+- **Model dosyaları:** `model/xfeat_1024.onnx` (ağ, 2,7 MB), `model/tidl_xfeat_1024/` (hızlandırıcı için derlenmiş ağ, 2,3 MB),
+  `model/harita_2021_0.5m.npz` (haritanın bilgisayarda bir kez çıkarılmış 383 443 noktası ve 64 sayılık tanımları, 47,7 MB, kayıpsız sıkıştırılmış).
 - **Görev türü:** Görsel konum kestirimi (regresyon: haritadaki x, y konumu, metre).
 - **Başarım metriği ve gerekçesi:** **10 m içinde bulma oranı** (%). Bir İHA için önemli olan konumun ne kadar sıklıkla güvenilir doğrulukta bulunduğudur. Ek metrik olarak **"yanlış ama emin" oranı** (sistemin kabul ettiği ama 20 m'den fazla hatalı sonuçlar) ve medyan hata raporlanır: seyrüsefer için yanlış bir konumu güvenle vermek, "bilmiyorum" demekten çok daha tehlikelidir.
-- **Eğitim verisi:** [hazır ağırlıklar ya da ince ayar]
+- **Eğitim verisi:** Bu projede ağ yeniden eğitilmedi. XFeat'in yayımlanmış ağırlıkları kullanıldı (yazarlarca MegaDepth ve COCO
+  görüntülerinden üretilmiş sentetik çiftlerle eğitilmiş; bu bölgeyle ilişkisi yok).
 - **Test verisi:** SWISSIMAGE'ın 2018 ve 2024 yıllarına ait görüntülerinden üretilmiş 640×480 kamera kareleri; harita ise 2021 yılı. Kareler rastgele konum, yön ve yükseklikte, hafif eğiklik, gürültü ve JPEG sıkıştırmasıyla üretildi; yön ±10°, yükseklik (yer izi) ±%10, önceki konum ±75 m hatalı verilir. Yıllar farklı olduğu için mevsim, bitki örtüsü, inşaat ve gölge değişiklikleri gerçektir.
-- **Eğitim süreci:** [ ]
+- **Eğitim süreci:** Eğitim yok. Hazırlık adımları (harita indirme, ONNX'e çevirme, TIDL derlemesi, harita noktalarının çıkarılması,
+  test karelerinin üretilmesi) `training/` altındaki betiklerle geliştirme bilgisayarında yapıldı; ayrıntı [training/README.md](training/README.md).
 - **Hızlandırıcıya derleme:** edgeai-tidl-tools 11_00_06_00, `c7x_firmware_version=11_00_00_00`, 8 bit, 16 kalibrasyon karesi (harita yılından; test yıllarından değil). Ağ TIDL'e uygun hale getirildi: girişteki örnek normalizasyonu CPU'ya alındı, 4×4 ortalama havuzlama iki adet 2×2'ye, `unfold` işlemi `pixel_unshuffle`'a çevrildi; dönüşümün sonucu değiştirmediği ölçüldü (en büyük fark ≤ 5·10⁻⁵).
-- **Hızlandırıcıda / CPU'da çalışan kısım:** Ağın 61 düğümünün tamamı tek alt çizge olarak hızlandırıcıda (C7x). CPU'da: görüntünün yön ve ölçeğe göre döndürülmesi, normalizasyon, nokta seçimi (softmax, yerel tepe bastırma, tanım örnekleme), haritayla eşleştirme (karşılıklı en yakın komşu), geometrik oylama (MAGSAC++ homografi) ve güven denetimi.
+- **Hızlandırıcıda / CPU'da çalışan kısım:** Ağın 61 düğümünün tamamı tek alt çizge olarak hızlandırıcıda (C7x). CPU'da (numpy + OpenCV,
+  torch yok): görüntünün pusulaya göre kuzey-yukarı döndürülmesi ve barometreye göre harita ölçeğine getirilmesi, normalizasyon, nokta seçimi
+  (softmax, yerel tepe bastırma, tanım örnekleme; PyTorch sürümüyle 4096 noktanın %100'ü aynı), haritayla eşleştirme (karşılıklı en yakın
+  komşu), geometrik oylama ve güven denetimi (en az 60 birbirini doğrulayan eş).
+- **İki aşamalı oylama:** Kare kuzey-yukarı ve harita ölçeğinde olduğu için kare ile harita arasındaki dönüşüm, kaydırma ile küçük bir
+  dönme ve ölçek farkından (benzerlik dönüşümü) ve biraz eğiklikten oluşur. Önce 2 eşten kurulan benzerlik dönüşümü RANSAC ile aranır
+  (32 piksel eşik, kamera eğikliğinin kare kenarında yaptığı sapmayı kapsar), sonra yalnız onu destekleyen eşlerden MAGSAC++ ile homografi
+  kurulur ve oylar tüm eşler üzerinde 4 piksel eşikle sayılır. Gerekçe: doğru eşlerin oranı %5 civarındayken 4 eşlik rastgele bir örneğin
+  tamamen doğru olma olasılığı ~6·10⁻⁶, 2 eşlik örneğin ~2,5·10⁻³'tür; doğrudan homografi aramak 5000 denemede doğru yeri kaçırabiliyordu
+  (bağımsız doğrulama karelerinde ölçüldü; aşağıda "Sonuçlar").
+- **Sensör destekli ön eleme:** Kare kuzey-yukarı ve harita ölçeğinde olduğu için her kare noktasının haritada nereye düşmesi gerektiği önceki
+  konumdan bellidir. Her nokta yalnız bu beklenen yerin çevresindeki harita noktalarıyla karşılaştırılır. Yarıçap sensör hatalarından hesaplanır:
+  önceki konum hatası (75 m) + pusula (±10°) ve ölçek (±%10) hatasının karenin en uzak noktasını kaydırdığı mesafe + eğiklik (30 m) ve
+  güvenlik (25 m) payı → kare başına ≈ 160–200 m. İsteğe bağlı yedek (`--yedek acik`): bu yarıçapla bulunamazsa 1 km'lik pencerenin
+  tamamıyla yeniden denenir. Değerlendirmede kapalıdır: iki aşamalı oylamayla 500 doğrulama karesinde (önceki konumu 150 m hatalı
+  kareler dahil) hiç ek kare bulmadı, işlemcide en pahalı adımdır. Konum uzun süre bulunamayıp önceki konum bayatladığında açılır.
 - **Hazır model kullanıldıysa:** XFeat ağırlıkları (verlab/accelerated_features, Apache-2.0).
 
 ## Sonuçlar
@@ -68,7 +88,12 @@ sudo python3 olcum/calistir.py --takim sahin
 
 ## Bu yarışmadaki katkı
 
-Proje bu yarışma için geliştirilmiştir.
+Proje bu yarışma için geliştirilmiştir (Aralık 2026). Hazır olarak yalnız XFeat ağının ağırlıkları ve SWISSIMAGE ortofotoları kullanıldı.
+Bu yarışmada yapılanlar: XFeat'in TIDL hızlandırıcısına uyarlanması (desteklenmeyen işlemlerin eşdeğerleriyle değiştirilmesi, eşdeğerliğin ölçülmesi,
+8 bit derleme ve doğruluk kaybının uçtan uca ölçülmesi); torch'suz numpy son işlem hattı; harita noktalarının önceden çıkarılıp kartta saklanması;
+kartın pusula/barometre bilgisini kullanan kuzey-yukarı hazırlık, sensör destekli ön eleme ve iki aşamalı oylama; "yanlış ama emin"
+sonuçları önleyen güven eşiği; son işlemin sonucu bit bit aynı kalacak şekilde hızlandırılması (yerel tepe bastırma ~6 kat);
+farklı yılların ortofotolarıyla gerçek değişim içeren test düzeneği.
 
 ## Kullanılan yapay zekâ araçları
 

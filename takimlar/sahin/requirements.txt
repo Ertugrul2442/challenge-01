@@ -1,5 +1,5 @@
-# Ek Python paketleri, sürümleriyle (paket==sürüm). Referans ortamda hazır gelen paketleri yazmanıza gerek yoktur.
-# Jüri Heyeti projeyi kurarken bu dosyayı `pip install -r requirements.txt` ile kurar; komutu README'deki kurulum adımlarına da yazın.
-# Örnek:
-# numpy==1.26.4
-# opencv-python-headless==4.10.0.84
+# Ek Python paketleri, surumleriyle. Juri bu dosyayi `pip install -r requirements.txt` ile kurar.
+# numpy ve onnxruntime (TIDL saglayicili t3-onnxruntime) referans ortamda hazir gelir ve BILEREK burada yazili degildir:
+# kartin onnxruntime'i oradaki numpy ile derlenmistir; numpy'i degistirmek hizlandiriciyi bozabilir.
+# OpenCV 4.10.0.84'un numpy sarti (Python 3.10 icin >= 1.21.2) Ubuntu 22.04'un numpy'iyla zaten saglanir, numpy'a dokunmaz.
+opencv-python-headless==4.10.0.84
