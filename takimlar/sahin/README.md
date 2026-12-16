@@ -72,15 +72,37 @@ sudo python3 olcum/calistir.py --takim sahin
 
 ## Sonuçlar
 
-[`olcum/calistir.py` ile `test-seti/` üzerinde elde edilen sonuçlar (`sonuc.json`).]
+> **Not (16.12.2026):** Kart henüz elimize ulaşmadı. Aşağıdaki doğruluk sayıları geliştirme bilgisayarında, kartın hızlandırıcısının
+> TIDL taklidiyle (8 bit, kartla aynı derlenmiş dosyalar) ve kartla aynı OpenCV sürümüyle (4.10) ölçüldü. Kartta `olcum/calistir.py`
+> ile ölçülen değerler (özellikle FPS ve gecikme) kart gelince bu tabloya yazılacaktır.
 
 | | Değer |
 |---|---|
-| 10 m içinde bulma oranı | |
-| FPS | |
-| Gecikme ortalama / p95 (ms) | |
+| 10 m içinde bulma oranı | **%77,3** (300 kare; 8 bit, hızlandırıcı taklidi) |
+| "Yanlış ama emin" oranı | **%0** (kabul edilen hiçbir sonuç 20 m'den fazla hatalı değil) |
+| Medyan hata (bulunan karelerde) | 1,43 m |
+| FPS | kartta ölçülecek (bilgisayarda, yalnız CPU, 4 iş parçacığı: 2,5) |
+| Gecikme ortalama / p95 (ms) | kartta ölçülecek (bilgisayarda, yalnız CPU, 4 iş parçacığı: 406 / 596) |
 
-[Varsa hızlandırıcılı ve yalnız CPU çalışmanın karşılaştırması: hız kazanımı, doğruluk farkı ve nedenleri.]
+**Yöntemin adım adım katkısı** (test-seti, 300 kare, tam hassas ağ, eşik 60 oy):
+
+| Yöntem | 10 m içinde | Yanlış ama emin | Medyan hata |
+|---|---|---|---|
+| 1 km pencerenin tamamıyla eşleştirme + doğrudan homografi | %58,0 | %0,3 | 1,47 m |
+| + sensör destekli ön eleme | %71,3 | %0 | 1,46 m |
+| + iki aşamalı oylama (son hâl) | **%80,3** | **%0** | 1,41 m |
+
+Yöntem kararları test setine bakılmadan, ayrı tohumla üretilmiş doğrulama (300 kare) ve sensör hatalarının varsayılanın iki katı
+olduğu zor şart setlerinde (200 kare: önceki konum ±150 m; pusula ±20° ve ölçek ±%20) verildi; ayrıntı [training/README.md](training/README.md).
+İki aşamalı oylama bu setlerde de bulma oranını artırdı (%66,0 → %74,0 ve %67,5 → %73,0) ve "yanlış ama emin" sonucu sıfırladı.
+
+**Hızlandırıcı (8 bit) ve tam hassas karşılaştırması:** 8 bit ağ ile 10 m içinde bulma %77,3, tam hassas (float32) ağ ile %80,3;
+"yanlış ama emin" ikisinde de %0, medyan hata 1,43 / 1,41 m. Farkın nedeni ölçüldü: 8 bitte değişen 11 karenin 10'u tam hassasta
+61–80 oyla eşiğin hemen üstündeydi. 8 bitin yuvarlaması tanımları biraz bozuyor (640×640 girişte 12 karede tam hassasla kosinüs
+benzerliği medyan 0,9965); bu karelerin 9'unda birbirini doğrulayan eş sayısı eşiğin altına indi ve sistem yanlış bir konum vermek
+yerine "bulunamadı" dedi, 1'inde hata 1,7 m'den 11,7 m'ye çıktı. Ters yönde 1 kare (14,2 m → 2,3 m) 10 m içine girdi. Hız karşılaştırması
+(hızlandırıcı ve yalnız CPU) kartta ölçülecek; bilgisayarda yalnız CPU ile kare başına medyan 368 ms (ağ 107 ms, son işlem 59 ms,
+eşleştirme 169 ms, oylama 3 ms).
 
 ## Demo videosu
 

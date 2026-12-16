@@ -15,3 +15,26 @@ Kartta değil, **geliştirme bilgisayarında** (x86, Ubuntu 24.04) çalışan ha
 
 Eğitim: XFeat'in hazır ağırlıkları (verlab/accelerated_features, Apache-2.0) kullanıldı; bu projede yeniden eğitilmedi.
 Harita dosyası kayıpsız sıkıştırılmıştır (`np.savez_compressed`; içerik ilk çıkarılanla bit bit aynı, sha256 ile doğrulandı).
+
+## Yöntem seçimi test setine bakılmadan yapıldı
+
+`test-seti/` (tohum 1) yalnız sonuç bildirmek için kullanıldı. Yöntem kararları (ön eleme yarıçapı, oylama türü ve eşiği, yedek
+aramanın kapatılması) **ayrı tohumlarla üretilmiş, test setiyle ortak karesi olmayan** doğrulama ve zor şart setlerinde verildi:
+
+```bash
+python sinav_uret.py --kamera 2018 --tohum 2 --cikti veri/dogrulama/t2_2018                     # dogrulama, 150 kare
+python sinav_uret.py --kamera 2024 --tohum 2 --cikti veri/dogrulama/t2_2024                     # dogrulama, 150 kare
+python sinav_uret.py --kamera 2018 --tohum 3 --n 100 --sapma 150 --cikti veri/zor/t3_2018_onceki150        # onceki konum ±150 m
+python sinav_uret.py --kamera 2024 --tohum 4 --n 100 --yon-hata 20 --olcek-hata 0.2 --cikti veri/zor/t4_2024_yon20_olcek20  # pusula ±20°, olcek ±%20
+```
+
+| Betik | Ne yapar |
+|---|---|
+| `s5_teshis.py` | Ön elemede çıkan "yanlış ama emin" karelerin teşhisi: doğru modelin oyu ön elemede de var mı, oylama daha çok denemeyle buluyor mu |
+| `s5_oylama_deney.py` + `s5_oylama_ozet.py` | Oylama yöntemlerini (doğrudan homografi 5000/50000 deneme, iki aşamalı 16/32 px) aynı eşlerde karşılaştırır |
+| `s5_karsilastir.py` | `src/konum.py` koşularını karşılaştırır (özet, kare kare fark, yedeksiz hesap) |
+| `s5_xfeat_hiz.py` (+ `xfeat_np_eski.py`) | Hızlandırılmış son işlemin eski sürümle **bit bit aynı** sonuç verdiğini (`np.array_equal`) ve hızını ölçer |
+
+Doğrulama (300 kare) ve zor şart (200 kare) setlerinde, ön elemeli aramada doğrudan homografi → iki aşamalı oylama (32 px):
+10 m içinde bulma %66,0 → %74,0 ve %67,5 → %73,0; "yanlış ama emin" 1 → 0 ve 1 → 0 kare. Yedek (1 km) arama bu 500 karede
+125 kez devreye girip hiç ek kare bulmadı → değerlendirmede kapalı.
