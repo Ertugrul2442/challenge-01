@@ -209,9 +209,10 @@ def yaricap_m(a, yer_izi_tahmin):
 
 
 def oylama(kp, H_nokta_ic, es, Aff3, a):
-    """Eslerden homografi (MAGSAC++, istege bagli once benzerlik). -> (inlier, olcek, merkez_px) ya da (0, 0, None)."""
+    """Eslerden homografi (MAGSAC++, istege bagli once benzerlik).
+    -> (inlier, olcek, merkez_px, Htop) ya da (0, 0, None, None). Htop: kare pikseli -> harita pikseli (demo yonu buradan okur)."""
     if len(es) < 8:
-        return 0, 0.0, None
+        return 0, 0.0, None, None
     p_s = kp[es[:, 0]].astype(np.float32)
     p_h = H_nokta_ic[es[:, 1]].astype(np.float32)
     if a.oylama == "iki":
@@ -222,16 +223,16 @@ def oylama(kp, H_nokta_ic, es, Aff3, a):
         A, inl1 = cv2.estimateAffinePartial2D(p_s, p_h, method=cv2.RANSAC, ransacReprojThreshold=a.benzerlik_esik_px,
                                               maxIters=5000, confidence=0.999)
         if A is None or inl1 is None or int(inl1.sum()) < 8:
-            return 0, 0.0, None
+            return 0, 0.0, None, None
         sec = inl1.ravel() > 0
         H, _ = cv2.findHomography(p_s[sec], p_h[sec], cv2.USAC_MAGSAC, a.esik_px, maxIters=5000, confidence=0.999)
         if H is None:
-            return 0, 0.0, None
+            return 0, 0.0, None, None
         inl = np.linalg.norm(cv2.perspectiveTransform(p_s[:, None], H)[:, 0] - p_h, axis=1) < a.esik_px
     else:
         H, inl = cv2.findHomography(p_s, p_h, cv2.USAC_MAGSAC, a.esik_px, maxIters=5000, confidence=0.999)
         if H is None:
-            return 0, 0.0, None
+            return 0, 0.0, None, None
     Htop = H @ Aff3
     kose = np.float32([[[0, 0]], [[IMG_W, 0]], [[IMG_W, IMG_H]], [[0, IMG_H]]])
     bulunan = cv2.perspectiveTransform(kose, Htop)
@@ -239,7 +240,7 @@ def oylama(kp, H_nokta_ic, es, Aff3, a):
     oran = cv2.contourArea(bulunan) / max(cv2.contourArea(beklenen), 1e-6)
     olcek = math.sqrt(oran) if (cv2.isContourConvex(bulunan.astype(np.float32)) and oran > 0) else 0.0
     m = Htop @ [IMG_W / 2, IMG_H / 2, 1]
-    return int(inl.sum()), olcek, (m[:2] / m[2]).tolist()
+    return int(inl.sum()), olcek, (m[:2] / m[2]).tolist(), Htop
 
 
 def kabul_mu(inlier, olcek, merkez, a):
@@ -265,7 +266,7 @@ def konum_bul(ag, img, ipucu, harita, a):
     ic = np.nonzero((H_nokta[:, 0] >= o[0] - yp) & (H_nokta[:, 0] < o[0] + yp) &
                     (H_nokta[:, 1] >= o[1] - yp) & (H_nokta[:, 1] < o[1] + yp))[0]
     Hn, Ht = H_nokta[ic], H_tanim[ic]
-    s = dict(n_sorgu=len(kp), n_harita=len(ic), yontem="", n_esle=0, inlier=0, olcek=0.0, merkez_px=None,
+    s = dict(n_sorgu=len(kp), n_harita=len(ic), yontem="", n_esle=0, inlier=0, olcek=0.0, merkez_px=None, donusum=None,
              yaricap_m=None, hazirlik_ms=(t1 - t0) * 1e3, ag_ms=(t2 - t1) * 1e3, son_islem_ms=(t3 - t2) * 1e3)
     esle_s = oy_s = 0.0
     denemeler = (["yerel", "genis"] if a.yedek == "acik" else ["yerel"]) if a.on_eleme == "acik" else ["genis"]
@@ -280,10 +281,10 @@ def konum_bul(ag, img, ipucu, harita, a):
         else:
             es, noktalar = mnn_genis(d, Ht), Hn
         u1 = time.perf_counter()
-        inlier, olcek, merkez = oylama(kp, noktalar, es, Aff3, a)
+        inlier, olcek, merkez, Hbul = oylama(kp, noktalar, es, Aff3, a)
         u2 = time.perf_counter()
         esle_s += u1 - u0; oy_s += u2 - u1
-        s.update(yontem=yontem, n_esle=len(es), inlier=inlier, olcek=olcek, merkez_px=merkez)
+        s.update(yontem=yontem, n_esle=len(es), inlier=inlier, olcek=olcek, merkez_px=merkez, donusum=Hbul)
         if kabul_mu(inlier, olcek, merkez, a):
             break
     s["esle_ms"], s["oylama_ms"] = esle_s * 1e3, oy_s * 1e3
@@ -334,6 +335,7 @@ def main(argv=None):
                 continue
             s = konum_bul(ag, img, ipucu, (H_nokta, H_tanim, gsd, kh), a)
             m = s.pop("merkez_px")
+            s.pop("donusum")                                     # yalniz canli demo kullanir (yon takibi)
             satir.update(islendi=1, kabul=int(s.pop("kabul")),
                          bulunan_x_m="" if m is None else round(m[0] * gsd, 3),
                          bulunan_y_m="" if m is None else round(m[1] * gsd, 3),

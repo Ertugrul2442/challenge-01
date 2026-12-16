@@ -36,6 +36,9 @@ python3 src/puanla.py --test-seti test-seti --cikti /tmp/sahin     # -> /tmp/sah
 
 # test-seti/ ile değerlendirme (repo kök dizininden; degerlendir.sh'ı çalıştırır)
 sudo python3 olcum/calistir.py --takim sahin
+
+# Canlı masa demosu (kartta, aşağı bakan kamera; ekran tarayıcıda http://<kart-adresi>:8080/)
+python3 src/demo.py --kaynak /dev/video2 --yer-izi 350 --goster web:8080 --kayit /tmp/demo
 ```
 
 ## Model
@@ -107,6 +110,21 @@ eşleştirme 169 ms, oylama 3 ms).
 ## Demo videosu
 
 [YouTube bağlantısı]
+
+**Düzenek:** Haritanın SWISSIMAGE **2024** görüntüsü 1:2500 ölçekle A3 kâğıda basılır (`training/demo_harita_bas.py`); kartta saklı harita
+**2021** yılına aittir, yani kart kâğıttaki görüntüyü daha önce hiç görmemiştir. Aşağı bakan kamera kâğıdın üstünde elle gezdirilir.
+`src/demo.py` her kareyi değerlendirmedeki hattın aynısıyla (`src/konum.py`) kartta konumlar ve ekrana canlı çizer: solda kamera, sağda
+kartın haritası üstünde iz, son konum ve karenin yer izi. Oylar 60'ın altındaysa konum uydurmaz, "bilmiyorum" der.
+
+**Gerçek uçuştan farkları:** Masada kartın pusulası kâğıdın kuzeyini bilemez; bu yüzden yön, bir önceki kabul edilen karenin görüntüden
+bulunan yönünden alınır (başta kamera kâğıdın üst kenarına bakar). Yükseklik elle yaklaşık sabit tutulur ve bulunan ölçekten güncellenir.
+GPS olmadığı için "önceki konum" programın kendi son bulduğu konumdur; bulamadıkça belirsizlik zamanla büyür, sınırı aşınca basılı alanın
+tamamında yeniden arar (ilk kare de böyle başlar).
+
+**Bilgisayarda prova (taklit, gerçek kamera değil):** `training/demo_simule.py` 120 karelik bir el uçuşu üretir (baskı soluklaşması, masa,
+lamba ışığı, eğiklik, bulanıklık; rota kâğıttan çıkıp geri döner). 8 bit hızlandırıcı taklidiyle: kâğıdın üstündeki 93 karenin 88'i
+10 m içinde (medyan hata 1,2 m), kâğıdın tamamen dışındaki 9 karenin hiçbirinde konum verilmedi, "yanlış ama emin" 0. Gerçek kâğıt ve
+kamerayla sonuç bundan kötü olabilir (parlama, renk, odak); asıl sonuç videodaki canlı çekimdir.
 
 ## Bu yarışmadaki katkı
 

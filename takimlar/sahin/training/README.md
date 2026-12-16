@@ -35,6 +35,20 @@ python sinav_uret.py --kamera 2024 --tohum 4 --n 100 --yon-hata 20 --olcek-hata 
 | `s5_karsilastir.py` | `src/konum.py` koşularını karşılaştırır (özet, kare kare fark, yedeksiz hesap) |
 | `s5_xfeat_hiz.py` (+ `xfeat_np_eski.py`) | Hızlandırılmış son işlemin eski sürümle **bit bit aynı** sonuç verdiğini (`np.array_equal`) ve hızını ölçer |
 
+## 16 bit çıkış denemesi (8 bit kaybı için)
+
+`tidl_derle.py --katman16 tanimlar,nokta_logit` ağın son iki katmanını 16 bit, geri kalanını 8 bit derler (TIDL karma hassasiyet).
+Doğrulama setinde (300 kare, 10 m içinde): tam hassas 222, 8 bit 219, 16 bit çıkışlı 218 kare; "yanlış ama emin" üçünde de 0.
+Değişen kareler iki yöne de dönüyor (60 oy ve 10 m sınırında) → kazanç yok, 8 bitte kalındı; test setinde koşulmadı.
+
+## Masa demosu hazırlığı
+
+| Betik | Ne yapar |
+|---|---|
+| `demo_harita_bas.py` | Basılacak haritayı üretir: SWISSIMAGE **2024** (kartta saklı harita 2021), 1:2500, A3 ya da iki A4; bölge, sınav ve doğrulama karelerinin başarılı olduğu alandan seçildi |
+| `demo_simule.py` | Kâğıdın üstünde gezdirilen kamerayı bilgisayarda taklit eder (baskı soluklaşması, masa, lamba, eğiklik, bulanıklık; kâğıttan çıkıp dönen rota) |
+| `demo_degerlendir.py` | `src/demo.py` kaydını taklidin gerçeğiyle karşılaştırır |
+
 Doğrulama (300 kare) ve zor şart (200 kare) setlerinde, ön elemeli aramada doğrudan homografi → iki aşamalı oylama (32 px):
 10 m içinde bulma %66,0 → %74,0 ve %67,5 → %73,0; "yanlış ama emin" 1 → 0 ve 1 → 0 kare. Yedek (1 km) arama bu 500 karede
 125 kez devreye girip hiç ek kare bulmadı → değerlendirmede kapalı.
