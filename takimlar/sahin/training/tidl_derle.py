@@ -37,6 +37,8 @@ def main():
     an.add_argument("--ayar-kare", type=int, default=16)
     an.add_argument("--ayar-tur", type=int, default=5)
     an.add_argument("--bit", type=int, default=8)
+    an.add_argument("--katman16", default="",
+                    help="yalniz bu katmanlarin ciktisi 16 bit (virgulle, ONNX cikti adlari; ornek: tanimlar,nokta_logit)")
     a = an.parse_args()
 
     tt = os.environ.get("TIDL_TOOLS_PATH")
@@ -70,6 +72,10 @@ def main():
         # forum konu 1068: kartin C7x yazilimi 11_00_00_00 ile uyumlu derleme sart
         "advanced_options:c7x_firmware_version": "11_00_00_00",
     }
+    if a.katman16:
+        # TIDL karma hassasiyet (docs/tidl_fsg_quantization.md C.1): agin geri kalani 8 bit kalir
+        secenek["advanced_options:output_feature_16bit_names_list"] = a.katman16
+    print("secenekler:", {k: v for k, v in secenek.items() if k != "tidl_tools_path"}, flush=True)
     so = rt.SessionOptions()
     t0 = time.time()
     s = rt.InferenceSession(a.model, providers=["TIDLCompilationProvider", "CPUExecutionProvider"],
