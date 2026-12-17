@@ -75,17 +75,17 @@ python3 src/demo.py --kaynak /dev/video2 --yer-izi 350 --goster web:8080 --kayit
 
 ## Sonuçlar
 
-> **Not (16.12.2026):** Kart henüz elimize ulaşmadı. Aşağıdaki doğruluk sayıları geliştirme bilgisayarında, kartın hızlandırıcısının
-> TIDL taklidiyle (8 bit, kartla aynı derlenmiş dosyalar) ve kartla aynı OpenCV sürümüyle (4.10) ölçüldü. Kartta `olcum/calistir.py`
-> ile ölçülen değerler (özellikle FPS ve gecikme) kart gelince bu tabloya yazılacaktır.
+> **Kartta ölçüldü (17.12.2026):** T3 Gemstone O1, Minimal v2026.1 + Edge AI 11.0, `degerlendir.sh` (ağ hızlandırıcıda, TIDL 8 bit).
+> Kartın sonucu, geliştirme bilgisayarındaki TIDL taklidiyle 300 karenin 300'ünde birebir aynı çıktı.
 
 | | Değer |
 |---|---|
-| 10 m içinde bulma oranı | **%77,3** (300 kare; 8 bit, hızlandırıcı taklidi) |
+| 10 m içinde bulma oranı | **%77,3** (300 kare, kartta) |
 | "Yanlış ama emin" oranı | **%0** (kabul edilen hiçbir sonuç 20 m'den fazla hatalı değil) |
 | Medyan hata (bulunan karelerde) | 1,43 m |
-| FPS | kartta ölçülecek (bilgisayarda, yalnız CPU, 4 iş parçacığı: 2,5) |
-| Gecikme ortalama / p95 (ms) | kartta ölçülecek (bilgisayarda, yalnız CPU, 4 iş parçacığı: 406 / 596) |
+| Toplam süre (300 kare) | 568 sn (4 çekirdekte 4 kare aynı anda → saniyede ~0,53 kare) |
+| FPS (tek kare, `sonuc.json`) | 0,136 |
+| Gecikme ortalama / p95 (ms) | 7337 / 9938 (bir karenin süresi; çoğu eşleştirme adımı, işlemcide) |
 
 **Yöntemin adım adım katkısı** (test-seti, 300 kare, tam hassas ağ, eşik 60 oy):
 

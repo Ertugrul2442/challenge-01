@@ -9,9 +9,12 @@ set -euo pipefail
 cd "$TAKIM_DIZINI"
 
 export OPENCV_LOG_LEVEL=ERROR
-# Kartin 4 cekirdegi. Kucuk matris carpimlarinda gereginden fazla is parcacigi isi yavaslatiyor (16.12 olculdu).
-export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-4}"
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+# Kartin 4 cekirdegi: 4 surec ayri kareleri isler, her biri tek is parcacigiyla (4 x 1 = 4 cekirdek).
+# Kareler birbirinden bagimsiz -> sonuc surec sayisindan etkilenmez (17.12 kartta olculdu: 300/300 kare tek surecle
+# birebir ayni; sure 1440 -> 577 sn). Harita bir kez yuklenir, surecler ortak kullanir (en cok ~0,7 GB bellek).
+SUREC="${SUREC:-4}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
-python3 src/konum.py --test-seti "$TEST_SETI" --cikti "$CIKTI_DIZINI"
+python3 src/konum.py --test-seti "$TEST_SETI" --cikti "$CIKTI_DIZINI" --surec "$SUREC"
 python3 src/puanla.py --test-seti "$TEST_SETI" --cikti "$CIKTI_DIZINI"

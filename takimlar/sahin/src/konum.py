@@ -70,6 +70,9 @@ def secenekler(argv=None):
     an.add_argument("--sure-siniri", type=float, default=1650.0,
                     help="bu kadar saniye gecince kalan kareler islenmez (juri siniri 1800 sn)")
     an.add_argument("--n", type=int, default=0, help="yalniz ilk n kare (0 = hepsi)")
+    an.add_argument("--surec", type=int, default=1,
+                    help="kareleri paylasan surec sayisi. Kareler birbirinden bagimsiz (onceki konum ipucudan gelir), "
+                         "bu yuzden sonuc surec sayisindan etkilenmez; harita bir kez yuklenir, surecler ortak kullanir")
     return an.parse_args(argv)
 
 
@@ -299,6 +302,111 @@ def ipuclarini_oku(test_seti):
         return [{k: satir[k] for k in IPUCU_SUTUNLARI} for satir in csv.DictReader(f)]
 
 
+_ORT = {}     # main() doldurur; --surec > 1 iken catallanan surecler bunu miras alir
+
+
+def _ag_ac():
+    a = _ORT["a"]
+    return Ag(a.model, a.derlenmis, a.arka)
+
+
+def _ag_kapat(ag):
+    """Cip oturumunu ACIKCA kapat. Kapatilmadan cikan surec (os._exit) cipte kaynak birakiyor: 17.12'de kartta
+    olculdu, kapatmayan 4 surecli bir kosudan sonra hicbir oturum acilamadi ("Create state function failed"),
+    ancak yeniden baslatma duzeltti; elle kapatinca 5 tur x 4 oturum sorunsuz acildi."""
+    if ag is not None:
+        ag.s = None
+    import gc
+    gc.collect()
+
+
+def _isci(k, n, kuyruk):
+    """k. surec: k, k+n, k+2n ... karelerini isler, her sonucu kuyruga yazar. Is parcacigi 1 (n surec x 1 = n cekirdek)."""
+    cv2.setNumThreads(1)
+    ag = None
+    try:
+        ag = _ORT["ag"] = _ag_ac()
+        kuyruk.put(("bilgi", k, (ag.hizlandirici, ag.saglayicilar, ag.mevcut)))
+        for i in range(k, len(_ORT["ipuclari"]), n):
+            kuyruk.put(("kare", i, _kare_isle(i)))
+    except BaseException as e:                       # sessiz olmesin: ana surec bu surecin kalan karelerini kendisi isler
+        kuyruk.put(("hata", k, f"{type(e).__name__}: {e}"))
+    finally:
+        _ORT["ag"] = None
+        _ag_kapat(ag)
+        kuyruk.put(("bitti", k, None))
+
+
+def _cok_surec(a, ipuclari, basla):
+    """Kareleri a.surec surece paylastirir; sonuclari kare sirasiyla dondurur (liste). Harita, catallanmadan once
+    yuklendigi icin kopyalanmaz, ortak kullanilir."""
+    import multiprocessing as mp
+    ctx = mp.get_context("fork")
+    kuyruk = ctx.Queue()
+    surecler = [ctx.Process(target=_isci, args=(k, a.surec, kuyruk), daemon=True) for k in range(a.surec)]
+    for s in surecler:
+        s.start()
+    import queue
+    sonuc, bilgi, bitenler = {}, None, set()
+    while len(bitenler) < a.surec:
+        try:
+            tur, k, v = kuyruk.get(timeout=10)
+        except queue.Empty:                          # "bitti" demeden olen surec (or. bellek yetmezligi) beklenmesin
+            for k, s in enumerate(surecler):
+                if k not in bitenler and not s.is_alive():
+                    time.sleep(1)
+                    if kuyruk.empty():
+                        log(f"HATA: surec {k} haber vermeden oldu (cikis kodu {s.exitcode})")
+                        bitenler.add(k)
+            continue
+        if tur == "kare":
+            sonuc[k] = v
+            if len(sonuc) % 25 == 0:
+                log(f"  {len(sonuc)}/{len(ipuclari)} kare, {time.perf_counter() - basla:.0f} sn")
+        elif tur == "bilgi":
+            bilgi = bilgi or v
+            if not v[0]:
+                log(f"UYARI: surec {k} agi HIZLANDIRICIDA ACAMADI -> CPU'da (yavas)")
+        elif tur == "hata":
+            log(f"HATA: surec {k} coktu: {v}")
+        else:
+            bitenler.add(k)
+    for s in surecler:
+        s.join()
+    kalan = [i for i in range(len(ipuclari)) if i not in sonuc]
+    if kalan:
+        log(f"UYARI: {len(kalan)} kare surecler tarafindan islenemedi -> ana surecte tek tek isleniyor")
+        _ORT["ag"] = _ag_ac()
+        try:
+            bilgi = bilgi or (_ORT["ag"].hizlandirici, _ORT["ag"].saglayicilar, _ORT["ag"].mevcut)
+            for i in kalan:
+                sonuc[i] = _kare_isle(i)
+        finally:
+            _ag_kapat(_ORT.pop("ag"))
+    return [sonuc[i] for i in range(len(ipuclari))], bilgi
+
+
+def _kare_isle(i):
+    """Bir kare -> (tahminler.csv satiri, durum). Durum: islendi | islenmedi (sure siniri) | okunamadi."""
+    a, ipucu = _ORT["a"], _ORT["ipuclari"][i]
+    gsd = _ORT["harita"][2]
+    satir = dict(dosya_adi=ipucu["dosya_adi"], islendi=0, kabul=0)
+    if time.perf_counter() - _ORT["basla"] > a.sure_siniri:
+        return satir, "islenmedi"
+    img = cv2.imread(str(pathlib.Path(a.test_seti) / "ornekler" / ipucu["dosya_adi"]))
+    if img is None:
+        log("UYARI: okunamadi, bulunamadi sayiliyor:", ipucu["dosya_adi"])
+        return satir, "okunamadi"
+    s = konum_bul(_ORT["ag"], img, ipucu, _ORT["harita"], a)
+    m = s.pop("merkez_px")
+    s.pop("donusum")                                     # yalniz canli demo kullanir (yon takibi)
+    satir.update(islendi=1, kabul=int(s.pop("kabul")),
+                 bulunan_x_m="" if m is None else round(m[0] * gsd, 3),
+                 bulunan_y_m="" if m is None else round(m[1] * gsd, 3),
+                 **{k: (round(v, 3) if isinstance(v, float) else ("" if v is None else v)) for k, v in s.items()})
+    return satir, "islendi"
+
+
 def main(argv=None):
     a = secenekler(argv)
     basla = time.perf_counter()
@@ -312,7 +420,14 @@ def main(argv=None):
     kh = KaroluHarita(H_nokta, H_tanim, a.karo) if a.on_eleme == "acik" else None
     log(f"harita: {len(H_nokta)} nokta @ {gsd} m/piksel | {len(ipuclari)} kare | on eleme {a.on_eleme}, yedek {a.yedek}, "
         f"kabul >= {a.min_inlier} oy | oylama {a.oylama}" + (f" ({a.benzerlik_esik_px:g} px)" if a.oylama == "iki" else ""))
-    ag = Ag(a.model, a.derlenmis, a.arka)
+    global _ORT
+    _ORT = dict(a=a, ipuclari=ipuclari, harita=(H_nokta, H_tanim, gsd, kh), basla=basla, ag=None)
+    if a.surec > 1:
+        sonuclar, ag_bilgi = _cok_surec(a, ipuclari, basla)     # hepsi burada islenir, asagida yalniz yazilir
+    else:
+        _ORT["ag"] = _ag_ac()
+        ag_bilgi = (_ORT["ag"].hizlandirici, _ORT["ag"].saglayicilar, _ORT["ag"].mevcut)
+        sonuclar = map(_kare_isle, range(len(ipuclari)))
     hazir_sn = time.perf_counter() - basla
     cikti = pathlib.Path(a.cikti); cikti.mkdir(parents=True, exist_ok=True)
     alanlar = ["dosya_adi", "islendi", "kabul", "bulunan_x_m", "bulunan_y_m", "inlier", "olcek", "yontem", "yaricap_m",
@@ -321,31 +436,17 @@ def main(argv=None):
     with open(cikti / "tahminler.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=alanlar)
         w.writeheader()
-        for i, ipucu in enumerate(ipuclari):
-            satir = dict(dosya_adi=ipucu["dosya_adi"], islendi=0, kabul=0)
-            if time.perf_counter() - basla > a.sure_siniri:
-                islenmeyen += 1
-                w.writerow(satir)
-                continue
-            img = cv2.imread(str(pathlib.Path(a.test_seti) / "ornekler" / ipucu["dosya_adi"]))
-            if img is None:
-                okunamayan += 1
-                log("UYARI: okunamadi, bulunamadi sayiliyor:", ipucu["dosya_adi"])
-                w.writerow(satir)
-                continue
-            s = konum_bul(ag, img, ipucu, (H_nokta, H_tanim, gsd, kh), a)
-            m = s.pop("merkez_px")
-            s.pop("donusum")                                     # yalniz canli demo kullanir (yon takibi)
-            satir.update(islendi=1, kabul=int(s.pop("kabul")),
-                         bulunan_x_m="" if m is None else round(m[0] * gsd, 3),
-                         bulunan_y_m="" if m is None else round(m[1] * gsd, 3),
-                         **{k: (round(v, 3) if isinstance(v, float) else ("" if v is None else v)) for k, v in s.items()})
+        for i, (satir, durum) in enumerate(sonuclar):
+            islenmeyen += durum == "islenmedi"
+            okunamayan += durum == "okunamadi"
             w.writerow(satir)
-            if (i + 1) % 25 == 0:
+            if a.surec == 1 and (i + 1) % 25 == 0:
                 log(f"  {i + 1}/{len(ipuclari)} kare, {time.perf_counter() - basla:.0f} sn")
+    if a.surec == 1:
+        _ag_kapat(_ORT.pop("ag"))
     if islenmeyen:
         log(f"UYARI: sure siniri ({a.sure_siniri:.0f} sn) asildi -> {islenmeyen} kare ISLENMEDI, bulunamadi sayilacak")
-    calisma = dict(hizlandirici=ag.hizlandirici, saglayicilar=ag.saglayicilar, mevcut_saglayicilar=ag.mevcut,
+    calisma = dict(hizlandirici=ag_bilgi[0], saglayicilar=ag_bilgi[1], mevcut_saglayicilar=ag_bilgi[2], surec=a.surec,
                    hazirlik_sn=hazir_sn, toplam_sn=time.perf_counter() - basla, islenmeyen=islenmeyen,
                    okunamayan=okunamayan, secenekler=vars(a))
     (cikti / "calisma.json").write_text(json.dumps(calisma, indent=1, ensure_ascii=False))
