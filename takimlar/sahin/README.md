@@ -107,6 +107,14 @@ yerine "bulunamadı" dedi, 1'inde hata 1,7 m'den 11,7 m'ye çıktı. Ters yönde
 (hızlandırıcı ve yalnız CPU) kartta ölçülecek; bilgisayarda yalnız CPU ile kare başına medyan 368 ms (ağ 107 ms, son işlem 59 ms,
 eşleştirme 169 ms, oylama 3 ms).
 
+**Eşleştirmeyi hızlandırıcıya taşıma denendi, kullanılmadı (kartta ölçüldü):** kartta bir karenin süresinin çoğu eşleştirme
+(işlemcide ~3,1 sn). Tarif çarpımı + karşılıklı en iyi eş, iki değişken girişli MatMul + ArgMax modeli olarak derlendi
+(`training/esle_tidl_deneme.py`). Bulgular: (1) bütün düğümler hızlandırıcıya gidiyor, ama ArgMax yalnız kanal ekseninde çalıştığı için
+tablo döndürülmeden, yayınlı MatMul ile kurulmalı (Transpose reddedildi); (2) 8 bit çıkışta en iyinin yeri 255'te taşıyor
+(256'ya bölümünden kalan %100 doğru), çıkışı 16 bit derleyince taklitte karşılıklı en iyi eşler numpy ile birebir aynı; (3) **kartta**
+64×256'lık blok çalışıyor ama hızlandırıcı 2,04 ms, numpy 0,48 ms (veri gidip gelme bedeli işten büyük); 64×2048'lik blok ise kartta
+ilk çalıştırmada takıldı (8 ve 16 bitte; bilgisayardaki taklitte çalışıyor). Kazanç olmadığı için eşleştirme işlemcide kaldı.
+
 ## Demo videosu
 
 [YouTube bağlantısı]
