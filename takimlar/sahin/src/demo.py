@@ -123,10 +123,12 @@ class Kaynak:
             # ag akisi (or. PC kamerasi -> USB agi uzerinden MJPEG): canli kaynak, en son kare islenir
             self.cap = cv2.VideoCapture(k, cv2.CAP_FFMPEG)
             self.canli = True
+            self.ag_adres = k                                      # kopunca yeniden acmak icin
         else:
             self.cap = cv2.VideoCapture(k)
             self.canli = a.canli_taklit
         self.taklit_fps = self.cap.get(cv2.CAP_PROP_FPS) if a.canli_taklit else 0
+        self.ag_adres = getattr(self, "ag_adres", None)
         self.bitti = False
         if not self.cap.isOpened():
             sys.exit(f"HATA: kaynak acilamadi: {k}")
@@ -152,8 +154,18 @@ class Kaynak:
                 self.okuma_hatasi += 1
                 if self.okuma_hatasi % 50 == 1:
                     log(f"UYARI: kameradan kare okunamadi ({self.okuma_hatasi}. kez)")
+                if self.ag_adres and self.okuma_hatasi % 20 == 0:
+                    # ag akisi koptu (telefon/aktarma yeniden basladi): baglantiyi yeniden ac
+                    self.cap.release()
+                    self.cap = cv2.VideoCapture(self.ag_adres, cv2.CAP_FFMPEG)
+                    log(f"UYARI: ag akisi yeniden acildi: {'basarili' if self.cap.isOpened() else 'acilamadi'}")
+                    if not self.cap.isOpened():
+                        time.sleep(1)
                 time.sleep(0.05)
                 continue
+            if self.okuma_hatasi:
+                log(f"kaynak geri geldi ({self.okuma_hatasi} basarisiz okumadan sonra)")
+                self.okuma_hatasi = 0
             with self.kilit:
                 self.son = (fr, time.time(), no)
             no += 1
