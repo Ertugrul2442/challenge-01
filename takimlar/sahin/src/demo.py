@@ -15,6 +15,7 @@ Gercek ucustan farklar (durust not, README'de de var):
 
 Ornekler:
   kartta USB kamera : python3 src/demo.py --kaynak /dev/video2 --yer-izi 350 --goster web:8080   (PC'de http://<kart>:8080)
+  ag akisi (PC kamerasi): python3 src/demo.py --kaynak http://192.168.7.59:8090/ --goster web:8080
   dosyadan (sinama) : python3 src/demo.py --kaynak kareler/ --kare-arasi 2 --goster yok --kayit cikti/
 """
 import argparse, csv, glob, json, math, os, pathlib, sys, threading, time
@@ -117,6 +118,10 @@ class Kaynak:
             gx, gy = (int(v) for v in a.cozunurluk.lower().split("x"))
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, gx)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, gy)
+            self.canli = True
+        elif k.split("://")[0] in ("http", "https", "rtsp", "tcp", "udp"):
+            # ag akisi (or. PC kamerasi -> USB agi uzerinden MJPEG): canli kaynak, en son kare islenir
+            self.cap = cv2.VideoCapture(k, cv2.CAP_FFMPEG)
             self.canli = True
         else:
             self.cap = cv2.VideoCapture(k)
