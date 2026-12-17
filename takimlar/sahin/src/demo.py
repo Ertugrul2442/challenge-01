@@ -264,12 +264,19 @@ class Takip:
                 self.sayac["kabul"] += 1
                 self.son_fix = (x, y, t)
                 self.iz.append((x, y))
-            elif self.iz and self.iz[-1] is not None:
-                self.iz.append(None)                               # bulunamayan kare: iz cizgisi burada kopar
-                if self.a.yon_takip == "acik":
+                # yon/olcek YALNIZ kabul edilen kareden guncellenir (19.12'de reddedilen karenin olcek=0'i
+                # yer izini 0'a indirmis, sonraki 433 kare bos islenmisti)
+                if self.a.yon_takip == "acik" and H is not None:
                     self.yon = bulunan_yon(H)
                 if self.a.olcek_takip == "acik":
-                    self.yer_izi *= s["olcek"]
+                    o = float(s["olcek"])
+                    yeni = self.yer_izi * o
+                    if 0.75 <= o <= 1.33 and 0.6 * self.a.yer_izi <= yeni <= 1.6 * self.a.yer_izi:
+                        self.yer_izi = yeni
+                    else:
+                        log(f"UYARI: olcek {o:.3f} supheli, yer izi {self.yer_izi:.0f} m'de birakildi")
+            elif self.iz and self.iz[-1] is not None:
+                self.iz.append(None)                               # bulunamayan kare: iz cizgisi burada kopar
             self.son = dict(satir=satir, kose_m=kose_m if s["kabul"] else None, belirsizlik=belirsizlik,
                             onceki=(ipucu["onceki_x_m"], ipucu["onceki_y_m"]), hizlandirici=self.ag.hizlandirici)
         if self.yazici:
