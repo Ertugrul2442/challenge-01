@@ -415,6 +415,7 @@ class Takip:
         self.vo = GorselTakip(a.kirp) if a.gorsel_takip == "acik" else None
         self.vo_toplam = [0.0, 0.0, 0.0]   # kumulatif (x_m, y_m, yon) kaymasi (XFeat sirasindaki hareketi korumak icin)
         self.vo_konum = None               # [x_m, y_m, yon, yer_izi, son_t, guvenli]
+        self.genis_deneme = 0              # genis aramada eski aciya (or. 27 deg) kilitlenmeyi onler
         self.yazici = None
         if a.kayit:
             pathlib.Path(a.kayit).mkdir(parents=True, exist_ok=True)
@@ -471,16 +472,22 @@ class Takip:
             belirsizlik = max(a.taban_hata, 20.0 + a.en_hiz * max(0.0, t - sf[2]))
         if belirsizlik is None or belirsizlik > a.genis_esik:
             # kalkis ya da uzun sure bulunamadi: basili alanin tamami (on eleme yok)
+            # Eski yonde (or. 27 deg) kilitlenip kalmamak icin son yon ile baslangic yonu (0 deg) donusumlu denenir
             b.on_eleme, b.pencere = "kapali", max(gen, yuk) + 40
             o = (x0 + gen / 2, y0 + yuk / 2)
             belirsizlik = None
+            if self.genis_deneme % 2 == 1:
+                yon_t, iz_t = a.yon, a.yer_izi
+            self.genis_deneme += 1
         elif vo_var:
             b.on_eleme, b.onceki_hata = "acik", belirsizlik
             o = (vk[0], vk[1])
             yon_t, iz_t = vk[2], vk[3]
+            self.genis_deneme = 0
         else:
             b.on_eleme, b.onceki_hata = "acik", belirsizlik
             o = sf[:2]
+            self.genis_deneme = 0
         ipucu = dict(yon_tahmin_derece=yon_t, yer_izi_tahmin_m=iz_t, onceki_x_m=o[0], onceki_y_m=o[1])
         return ipucu, b, belirsizlik
 
