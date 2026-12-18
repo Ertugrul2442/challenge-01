@@ -814,7 +814,9 @@ class Yayin:
                             "x.strokeStyle='#00e5ff';x.lineWidth=3;x.beginPath();x.arc(u,v,9,0,6.29);x.stroke();}"
                             "else{sm=null;}}"
                             "requestAnimationFrame(kareCiz);"
-                            "setInterval(()=>{fetch('/durum.json').then(r=>r.json()).then(d=>{sonD=d;yaziGuncelle(d);}).catch(()=>{});},150);"
+                            "async function poll(){while(true){try{const r=await fetch('/durum.json',{cache:'no-store'});"
+                            "if(r.ok){const d=await r.json();sonD=d;yaziGuncelle(d);}}catch(e){}"
+                            "await new Promise(r=>setTimeout(r,150));}} poll();"
                             "</script></body></html>"
                         ).encode("utf-8")
                     else:
