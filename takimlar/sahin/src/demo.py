@@ -18,7 +18,7 @@ Ornekler:
   ag akisi (PC kamerasi): python3 src/demo.py --kaynak http://192.168.7.59:8090/ --goster web:8080
   dosyadan (sinama) : python3 src/demo.py --kaynak kareler/ --kare-arasi 2 --goster yok --kayit cikti/
 """
-import argparse, csv, glob, json, math, os, pathlib, sys, threading, time
+import argparse, csv, glob, json, math, os, pathlib, signal, sys, threading, time, urllib.request
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 import cv2
@@ -119,8 +119,25 @@ class Kaynak:
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, gx)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, gy)
             self.canli = True
-        elif k.split("://")[0] in ("http", "https", "rtsp", "tcp", "udp"):
-            # ag akisi (or. PC kamerasi -> USB agi uzerinden MJPEG): canli kaynak, en son kare islenir
+        elif k.split("://")[0] in ("http", "https"):
+            # HTTP MJPEG ag akisi: arka planda YALNIZ ham JPEG baytlarini toplar, decode ETMEZ!
+            # Kartta 28 FPS 720p decode 1+ cekirdek yiyip eslestirmeyi ~1,1 sn yavaslatiyordu (18.12 olculdu).
+            # Kare yalniz isci ya da ekran isteyince 1 kez decode edilir (saniyede 28 yerine ~2 kez).
+            self.canli = True
+            self.ag_adres = k
+            self.cap = None
+            self.taklit_fps = 0
+            self.bitti = False
+            self.kilit = threading.Lock()
+            self.son = (None, 0.0, -1)
+            self._son_jpg = (None, 0.0, -1)
+            self._cozulen_no = -1
+            self.dur = False
+            self.okuma_hatasi = 0
+            log(f"kaynak: canli MJPEG akisi (istege bagli cozme) {k}")
+            threading.Thread(target=self._oku_mjpeg, daemon=True).start()
+            return
+        elif k.split("://")[0] in ("rtsp", "tcp", "udp"):
             self.cap = cv2.VideoCapture(k, cv2.CAP_FFMPEG)
             self.canli = True
             self.ag_adres = k                                      # kopunca yeniden acmak icin
@@ -170,9 +187,60 @@ class Kaynak:
                 self.son = (fr, time.time(), no)
             no += 1
 
+    def _oku_mjpeg(self):
+        """HTTP MJPEG akisindan ham JPEG karelerini (FFD8..FFD9) decode etmeden ayirir; en son kareyi saklar."""
+        no = 0
+        while not self.dur:
+            try:
+                with urllib.request.urlopen(self.ag_adres, timeout=5) as resp:
+                    if self.okuma_hatasi:
+                        log(f"kaynak geri geldi ({self.okuma_hatasi} basarisiz baglantidan sonra)")
+                        self.okuma_hatasi = 0
+                    buf = bytearray()
+                    while not self.dur:
+                        parca = resp.read(32768)
+                        if not parca:
+                            break
+                        buf.extend(parca)
+                        # Tamamlanmis son JPEG'i bul; arada birikmis eskileri atla
+                        son_jpg = None
+                        while True:
+                            bas = buf.find(b"\xff\xd8")
+                            if bas < 0:
+                                if len(buf) > 4096:
+                                    del buf[:-2]
+                                break
+                            bit = buf.find(b"\xff\xd9", bas + 2)
+                            if bit < 0:
+                                if bas > 0:
+                                    del buf[:bas]
+                                break
+                            son_jpg = bytes(buf[bas:bit + 2])
+                            del buf[:bit + 2]
+                            no += 1
+                        if son_jpg is not None:
+                            with self.kilit:
+                                self._son_jpg = (son_jpg, time.time(), no - 1)
+            except Exception as e:
+                self.okuma_hatasi += 1
+                if self.okuma_hatasi % 10 == 1:
+                    log(f"UYARI: MJPEG akisi okunamadi ({self.okuma_hatasi}. kez): {e}")
+                time.sleep(0.5)
+
     def en_son(self):
         with self.kilit:
-            return self.son
+            if getattr(self, "_son_jpg", None) is not None and self._son_jpg[0] is not None:
+                jpg, t, no = self._son_jpg
+                if no == self._cozulen_no:
+                    return self.son
+            else:
+                return self.son
+        fr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if fr is not None:
+            with self.kilit:
+                self.son = (fr, t, no)
+                self._cozulen_no = no
+        return self.son
 
     def sirali(self):
         """(kare, zaman_sn, ad) uretir; zaman yapay: sira x --kare-arasi."""
@@ -271,10 +339,12 @@ class Takip:
                 if self.a.olcek_takip == "acik":
                     o = float(s["olcek"])
                     yeni = self.yer_izi * o
-                    if 0.75 <= o <= 1.33 and 0.6 * self.a.yer_izi <= yeni <= 1.6 * self.a.yer_izi:
+                    # Mutlak sinir yeterli (konum.py kabul_mu zaten 0.6<o<1.6 korur); eski 0.75<=o<=1.33
+                    # siniri yer izi 437 m'ye kayinca dogru 0.698/0.739 duzeltmelerini reddedip kendini kilitliyordu
+                    if 0.6 * self.a.yer_izi <= yeni <= 1.6 * self.a.yer_izi:
                         self.yer_izi = yeni
                     else:
-                        log(f"UYARI: olcek {o:.3f} supheli, yer izi {self.yer_izi:.0f} m'de birakildi")
+                        log(f"UYARI: yer izi {yeni:.0f} m (olcek {o:.3f}) sinir disi, {self.yer_izi:.0f} m'de birakildi")
             elif self.iz and self.iz[-1] is not None:
                 self.iz.append(None)                               # bulunamayan kare: iz cizgisi burada kopar
             self.son = dict(satir=satir, kose_m=kose_m if s["kabul"] else None, belirsizlik=belirsizlik,
@@ -436,15 +506,22 @@ def main(argv=None):
             cv2.imwrite(str(kayit_dir / f"ekran_{no:05d}.jpg"), e, [cv2.IMWRITE_JPEG_QUALITY, 85])
 
     kaynak = Kaynak(a)
+    dur, isci_th = threading.Event(), None
+    def _durdur(*_):
+        dur.set()
+        kaynak.dur = True
+    signal.signal(signal.SIGTERM, _durdur)
     try:
         if not kaynak.canli:
             for fr, t, ad in kaynak.sirali():
+                if dur.is_set():
+                    break
                 s = takip.isle(fr, t, ad)
                 goster(ekran.ciz(fr, takip.durum()), s["kare_no"])
                 log(f"{ad}: {'KABUL' if s['kabul'] else 'yok  '} oy {s['inlier']:4d} {s['yontem']:5s} "
                     f"x {s.get('x_m', '')} y {s.get('y_m', '')}  {s['sure_ms']:.0f} ms")
         else:
-            dur, isleniyor = threading.Event(), threading.Event()
+            isleniyor = threading.Event()
 
             def isci():
                 son_no = -1
@@ -459,15 +536,34 @@ def main(argv=None):
                     s = takip.isle(fr, t, f"kare_{no:05d}")
                     log(f"kare {no}: {'KABUL' if s['kabul'] else 'yok  '} oy {s['inlier']:4d} {s['yontem']:5s} "
                         f"{s['sure_ms']:.0f} ms")
-            threading.Thread(target=isci, daemon=True).start()
+            isci_th = threading.Thread(target=isci, daemon=True)
+            isci_th.start()
             sayac = 0
-            while not (kaynak.bitti and not isleniyor.is_set()):
-                fr, _, _ = kaynak.en_son()
-                goster(ekran.ciz(fr, takip.durum()), sayac if a.kayit_goruntu else None)
-                sayac += 1
-                time.sleep(0.1)
+            son_islenen = -1
+            son_cizim = 0.0
+            while not dur.is_set() and not (kaynak.bitti and not isleniyor.is_set()):
+                d = takip.durum()
+                yeni_sonuc = d["sayac"]["islenen"] != son_islenen
+                simdi = time.perf_counter()
+                # Ekran: yeni konum gelince ANINDA, yoksa saniyede ~2 kez (10 Hz cizim+JPEG kartta +1,1 sn yiyordu).
+                # Diske goruntu kaydi (--kayit-goruntu): yalniz yeni konum karesinde 1 kez (disk + CPU tasarrufu).
+                if yeni_sonuc or simdi - son_cizim >= 0.5:
+                    fr, _, _ = kaynak.en_son()
+                    goster(ekran.ciz(fr, d), d["sayac"]["islenen"] if (a.kayit_goruntu and yeni_sonuc) else None)
+                    son_cizim = simdi
+                    if yeni_sonuc:
+                        son_islenen = d["sayac"]["islenen"]
+                    sayac += 1
+                time.sleep(0.05)
     except KeyboardInterrupt:
         pass
+    finally:
+        dur.set()
+        kaynak.dur = True
+        if isci_th is not None:
+            isci_th.join(timeout=15)
+        takip.ag = None
+        K._ag_kapat(ag)
     d = takip.durum()["sayac"]
     log(f"bitti: {d['islenen']} kare islendi, {d['kabul']} kabul")
 
