@@ -688,13 +688,14 @@ class Ekran:
 class Yayin:
     """Tarayicidan izlenen akis (MJPEG veya canli HTML5 Canvas + JSON): http://<kart>:PORT/ ."""
 
-    def __init__(self, port, canli_kamera_url=None, dur_cb=None, harita_img=None, durum_cb=None):
+    def __init__(self, port, canli_kamera_url=None, dur_cb=None, harita_img=None, durum_cb=None, cam_cb=None):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         yayin = self
         self.jpg, self.kilit, self.yeni = None, threading.Lock(), threading.Condition()
         self.canli_kamera_url = canli_kamera_url
         self.dur_cb = dur_cb
         self.durum_cb = durum_cb
+        self.cam_cb = cam_cb
         self.harita_jpg = None
         if harita_img is not None:
             _, hb = cv2.imencode(".jpg", harita_img, [cv2.IMWRITE_JPEG_QUALITY, 88])
@@ -730,6 +731,28 @@ class Yayin:
                     self.send_header("Content-Type", "text/plain")
                     self.end_headers()
                     self.wfile.write(b"durduruluyor\n")
+                elif self.path.startswith("/cam") and yayin.cam_cb is not None:
+                    # Karta dogrudan takili USB kamera icin hafif (~10 FPS, 640x480) MJPEG akisi
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=kare")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    try:
+                        while True:
+                            fr = yayin.cam_cb()
+                            if fr is not None:
+                                h, w = fr.shape[:2]
+                                if w > 640:
+                                    fr = cv2.resize(fr, (640, int(h * 640 / w)), interpolation=cv2.INTER_AREA)
+                                ok, b = cv2.imencode(".jpg", fr, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                                if ok:
+                                    j = b.tobytes()
+                                    self.wfile.write(b"--kare\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                                                     str(len(j)).encode() + b"\r\n\r\n" + j + b"\r\n")
+                                    self.wfile.flush()
+                            time.sleep(0.10)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
                 elif self.path.startswith("/akis"):
                     self.send_response(200)
                     self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=kare")
@@ -858,7 +881,8 @@ def main(argv=None):
         kaynak.dur = True
     signal.signal(signal.SIGTERM, _durdur)
     yayin = Yayin(int(a.goster.split(":")[1]), a.canli_kamera_url, _durdur,
-                  harita_img=ekran.harita, durum_cb=takip.durum_json) if a.goster.startswith("web:") else None
+                  harita_img=ekran.harita, durum_cb=takip.durum_json,
+                  cam_cb=lambda: kaynak.en_son(yeni_cek=False)[0]) if a.goster.startswith("web:") else None
     pencere = a.goster == "pencere"
     kayit_dir = pathlib.Path(a.kayit) if a.kayit else None
 
