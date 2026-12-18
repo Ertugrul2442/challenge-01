@@ -52,6 +52,9 @@ def secenekler(argv=None):
     an.add_argument("--genis-esik", type=float, default=250.0, help="belirsizlik bunu asarsa butun alanda genis arama (m)")
     an.add_argument("--kare-arasi", type=float, default=2.0, help="dosya/klasor kaynaginda kareler arasi varsayilan sure (sn)")
     an.add_argument("--goster", default="web:8080", help="web:PORT | pencere | yok")
+    an.add_argument("--canli-kamera-url", default=None,
+                    help="tarayicida sol kutuda dogrudan gosterilecek kamera akisi (or. http://127.0.0.1:8090/video); "
+                         "verilirse kart yalniz haritayi ve yalniz yeni konumda cizer (30 FPS akici kamera, %0 ekran yuku)")
     an.add_argument("--kayit", default=None, help="kayit klasoru: demo_kayit.csv (+ --kayit-goruntu ile ekran kareleri)")
     an.add_argument("--kayit-goruntu", action="store_true")
     an.add_argument("--n", type=int, default=0, help="dosya/klasor kaynaginda en fazla n kare")
@@ -120,9 +123,6 @@ class Kaynak:
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, gy)
             self.canli = True
         elif k.split("://")[0] in ("http", "https"):
-            # HTTP MJPEG ag akisi: arka planda YALNIZ ham JPEG baytlarini toplar, decode ETMEZ!
-            # Kartta 28 FPS 720p decode 1+ cekirdek yiyip eslestirmeyi ~1,1 sn yavaslatiyordu (18.12 olculdu).
-            # Kare yalniz isci ya da ekran isteyince 1 kez decode edilir (saniyede 28 yerine ~2 kez).
             self.canli = True
             self.ag_adres = k
             self.cap = None
@@ -134,8 +134,16 @@ class Kaynak:
             self._cozulen_no = -1
             self.dur = False
             self.okuma_hatasi = 0
-            log(f"kaynak: canli MJPEG akisi (istege bagli cozme) {k}")
-            threading.Thread(target=self._oku_mjpeg, daemon=True).start()
+            yol_kucuk = k.split("?")[0].lower()
+            self.tek_kare = yol_kucuk.endswith((".jpg", ".jpeg")) or "/shot" in yol_kucuk
+            if self.tek_kare:
+                # Tek kare (snapshot) modu: arka plan thread'i YOK, isci her yeni karede tam o anki taze JPEG'i ceker.
+                # Sifir tampon gecikmesi, sifir arka plan CPU yuku, sifir USB agi tikanmasi!
+                self._tek_no = 0
+                log(f"kaynak: canli tek-kare (sifir gecikme) {k}")
+            else:
+                log(f"kaynak: canli MJPEG akisi (istege bagli cozme) {k}")
+                threading.Thread(target=self._oku_mjpeg, daemon=True).start()
             return
         elif k.split("://")[0] in ("rtsp", "tcp", "udp"):
             self.cap = cv2.VideoCapture(k, cv2.CAP_FFMPEG)
@@ -227,7 +235,32 @@ class Kaynak:
                     log(f"UYARI: MJPEG akisi okunamadi ({self.okuma_hatasi}. kez): {e}")
                 time.sleep(0.5)
 
-    def en_son(self):
+    def en_son(self, yeni_cek=True):
+        if getattr(self, "tek_kare", False):
+            if not yeni_cek:
+                with self.kilit:
+                    return self.son
+            try:
+                with urllib.request.urlopen(self.ag_adres, timeout=3) as resp:
+                    jpg = resp.read()
+                t = time.time()
+                fr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if fr is not None:
+                    if self.okuma_hatasi:
+                        log(f"kaynak geri geldi ({self.okuma_hatasi} basarisiz denemeden sonra)")
+                        self.okuma_hatasi = 0
+                    with self.kilit:
+                        no = self._tek_no
+                        self._tek_no += 1
+                        self.son = (fr, t, no)
+                        return self.son
+            except Exception as e:
+                self.okuma_hatasi += 1
+                if self.okuma_hatasi % 10 == 1:
+                    log(f"UYARI: tek kare alinamadi ({self.okuma_hatasi}. kez): {e}")
+                time.sleep(0.3)
+            with self.kilit:
+                return self.son
         with self.kilit:
             if getattr(self, "_son_jpg", None) is not None and self._son_jpg[0] is not None:
                 jpg, t, no = self._son_jpg
@@ -378,19 +411,7 @@ class Ekran:
     def px(self, x, y):
         return int(round((x - self.a.alan[0]) * self.s)), int(round((y - self.a.alan[1]) * self.s))
 
-    def ciz(self, fr, d):
-        W, H = 640 + 20 + self.HW + 20, max(480, self.harita.shape[0]) + 190
-        e = np.full((H, W, 3), 30, np.uint8)
-        y_ust = 50
-        if fr is not None:
-            h, w = fr.shape[:2]
-            x0, y0, cw, ch = kirp_kutusu(h, w, self.a.kirp)
-            k = min(640 / w, 480 / h)
-            g = cv2.resize(fr, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA)
-            e[y_ust:y_ust + g.shape[0], 10:10 + g.shape[1]] = g
-            cv2.rectangle(e, (10 + int(x0 * k), y_ust + int(y0 * k)), (10 + int((x0 + cw) * k), y_ust + int((y0 + ch) * k)),
-                          (0, 220, 255), 2)
-        hx = 640 + 30
+    def _harita_ve_yazi(self, d):
         m = self.harita.copy()
         iz = d["iz"]
         for i in range(1, len(iz)):
@@ -409,6 +430,49 @@ class Ekran:
             cv2.circle(m, p, 7, (0, 140, 255), 2, cv2.LINE_AA)
             if son and son["belirsizlik"]:
                 cv2.circle(m, p, int(son["belirsizlik"] * self.s), (0, 140, 255), 1, cv2.LINE_AA)
+        if satir is None:
+            yazi = [("Bekleniyor: ilk kare isleniyor (kalkis = butun alan)", (255, 255, 255))]
+        else:
+            if satir["kabul"]:
+                yazi = [(f"BULUNDU  x={satir['x_m']:.0f} m  y={satir['y_m']:.0f} m   oy {satir['inlier']} (esik 60)", (0, 255, 0))]
+            else:
+                yazi = [(f"BILMIYORUM  oy {satir['inlier']} < 60  -> konum uydurulmaz", (0, 140, 255))]
+            arama = "genis (butun alan)" if satir["onceki_hata_m"] == "" else \
+                f"yerel +-{satir['onceki_hata_m']:.0f} m (R={float(satir['yaricap_m'] or 0):.0f} m)"
+            hiz = "EVET (C7x)" if son["hizlandirici"] else "HAYIR (CPU)"
+            yazi.append((f"arama: {arama}  yon {satir['yon_derece']:.0f} deg  iz {satir['yer_izi_m']:.0f} m", (230, 230, 230)))
+            yazi.append((f"sure {satir['sure_ms']:.0f} ms (ag {satir['ag_ms']:.0f} ms, {hiz})  "
+                         f"kare {d['sayac']['islenen']}  kabul {d['sayac']['kabul']}", (230, 230, 230)))
+        return m, yazi
+
+    def ciz_harita(self, d):
+        """Yalniz harita + durum yazisi (tarayici sol kamerayi dogrudan 30 FPS gosterdiginde kullanilir)."""
+        m, yazi = self._harita_ve_yazi(d)
+        W, H = self.HW + 20, m.shape[0] + 150
+        e = np.full((H, W, 3), 30, np.uint8)
+        e[10:10 + m.shape[0], 10:10 + m.shape[1]] = m
+        f = cv2.FONT_HERSHEY_SIMPLEX
+        cv2.putText(e, "kartta sakli harita: SWISSIMAGE 2021 (c) swisstopo  |  basili kagit: 2024",
+                    (10, m.shape[0] + 32), f, 0.48, (200, 200, 200), 1, cv2.LINE_AA)
+        y = m.shape[0] + 68
+        for i, (t, r) in enumerate(yazi):
+            cv2.putText(e, t, (10, y + i * 28), f, 0.62 if i == 0 else 0.52, r, 2 if i == 0 else 1, cv2.LINE_AA)
+        return e
+
+    def ciz(self, fr, d):
+        m, yazi = self._harita_ve_yazi(d)
+        W, H = 640 + 20 + self.HW + 20, max(480, m.shape[0]) + 190
+        e = np.full((H, W, 3), 30, np.uint8)
+        y_ust = 50
+        if fr is not None:
+            h, w = fr.shape[:2]
+            x0, y0, cw, ch = kirp_kutusu(h, w, self.a.kirp)
+            k = min(640 / w, 480 / h)
+            g = cv2.resize(fr, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA)
+            e[y_ust:y_ust + g.shape[0], 10:10 + g.shape[1]] = g
+            cv2.rectangle(e, (10 + int(x0 * k), y_ust + int(y0 * k)), (10 + int((x0 + cw) * k), y_ust + int((y0 + ch) * k)),
+                          (0, 220, 255), 2)
+        hx = 640 + 30
         e[y_ust:y_ust + m.shape[0], hx:hx + m.shape[1]] = m
         f = cv2.FONT_HERSHEY_SIMPLEX
         cv2.putText(e, "SAHIN | GNSS'siz gorsel konum | T3 Gemstone O1 kartinda canli", (10, 32), f, 0.8, (255, 255, 255), 2,
@@ -417,19 +481,6 @@ class Ekran:
         cv2.putText(e, "kartta sakli harita: SWISSIMAGE 2021 (c) swisstopo  |  basili kagit: 2024", (hx, y_ust + m.shape[0] + 22),
                     f, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
         y = y_ust + max(480, m.shape[0]) + 60
-        if satir is None:
-            yazi = [("Bekleniyor: ilk kare isleniyor (kalkis = butun basili alanda arama)", (255, 255, 255))]
-        else:
-            if satir["kabul"]:
-                yazi = [(f"BULUNDU  x={satir['x_m']:.0f} m  y={satir['y_m']:.0f} m   oy {satir['inlier']} (esik 60)", (0, 255, 0))]
-            else:
-                yazi = [(f"BILMIYORUM  oy {satir['inlier']} < 60  -> konum uydurulmaz, son bilinen konum turuncu", (0, 140, 255))]
-            arama = "genis (butun alan)" if satir["onceki_hata_m"] == "" else \
-                f"yerel, onceki konum +-{satir['onceki_hata_m']:.0f} m (yaricap {float(satir['yaricap_m'] or 0):.0f} m)"
-            hiz = "EVET (C7x)" if son["hizlandirici"] else "HAYIR (CPU)"
-            yazi.append((f"arama: {arama}   yon {satir['yon_derece']:.0f} deg   yer izi {satir['yer_izi_m']:.0f} m", (230, 230, 230)))
-            yazi.append((f"sure {satir['sure_ms']:.0f} ms (ag {satir['ag_ms']:.0f} ms, hizlandirici {hiz})   "
-                         f"kare {d['sayac']['islenen']}  kabul {d['sayac']['kabul']}", (230, 230, 230)))
         for i, (t, r) in enumerate(yazi):
             cv2.putText(e, t, (10, y + i * 32), f, 0.75 if i == 0 else 0.6, r, 2 if i == 0 else 1, cv2.LINE_AA)
         return e
@@ -438,37 +489,70 @@ class Ekran:
 class Yayin:
     """Tarayicidan izlenen akis (MJPEG): http://<kart>:PORT/ . Ek paket gerekmez (python http.server)."""
 
-    def __init__(self, port):
+    def __init__(self, port, canli_kamera_url=None, dur_cb=None):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         yayin = self
         self.jpg, self.kilit, self.yeni = None, threading.Lock(), threading.Condition()
+        self.canli_kamera_url = canli_kamera_url
+        self.dur_cb = dur_cb
 
         class Isleyici(BaseHTTPRequestHandler):
             def log_message(self, *x):
                 pass
 
             def do_GET(self):
-                if self.path.startswith("/akis"):
+                if self.path.startswith("/dur"):
+                    if yayin.dur_cb:
+                        yayin.dur_cb()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"durduruluyor\n")
+                elif self.path.startswith("/akis"):
                     self.send_response(200)
                     self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=kare")
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     try:
+                        son_gonderilen = None
                         while True:
                             with yayin.yeni:
-                                yayin.yeni.wait(timeout=2)
+                                if yayin.jpg is son_gonderilen:
+                                    yayin.yeni.wait(timeout=2)
                                 j = yayin.jpg
                             if j is None:
                                 continue
+                            son_gonderilen = j
                             self.wfile.write(b"--kare\r\nContent-Type: image/jpeg\r\nContent-Length: " +
                                              str(len(j)).encode() + b"\r\n\r\n" + j + b"\r\n")
+                            self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError):
                         return
                 else:
-                    g = b"<html><body style='margin:0;background:#1e1e1e'><img src='/akis' style='width:100%'></body></html>"
+                    if yayin.canli_kamera_url:
+                        html = (
+                            "<!doctype html><html><head><meta charset='utf-8'><title>SAHIN Canli</title>"
+                            "<style>body{margin:0;background:#1e1e1e;color:#eee;font-family:sans-serif;padding:10px}"
+                            "h2{margin:0 0 10px 0;font-size:20px}.row{display:flex;gap:14px;align-items:flex-start}"
+                            ".cam{position:relative;flex:1;max-width:48%;background:#000}"
+                            ".cam img{width:100%;display:block}"
+                            ".cerceve{position:absolute;top:0;bottom:0;left:50%;transform:translateX(-50%);"
+                            "aspect-ratio:4/3;height:100%;border:3px solid #ffd400;box-sizing:border-box;pointer-events:none}"
+                            ".map{flex:1.15;max-width:52%}.map img{width:100%;display:block}"
+                            ".alt{font-size:13px;color:#bbb;margin-top:6px}</style></head><body>"
+                            "<h2>SAHIN | GNSS'siz gorsel konum | T3 Gemstone O1 kartinda canli</h2>"
+                            "<div class='row'>"
+                            f"<div class='cam'><img src='{yayin.canli_kamera_url}'><div class='cerceve'></div>"
+                            "<div class='alt'>canli kamera (sari cerceve = kullanilan 4:3 bolge)</div></div>"
+                            "<div class='map'><img src='/akis'></div>"
+                            "</div></body></html>"
+                        ).encode("utf-8")
+                    else:
+                        html = b"<html><body style='margin:0;background:#1e1e1e'><img src='/akis' style='width:100%'></body></html>"
                     self.send_response(200)
-                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.end_headers()
-                    self.wfile.write(g)
+                    self.wfile.write(html)
 
         self.sunucu = ThreadingHTTPServer(("0.0.0.0", port), Isleyici)
         threading.Thread(target=self.sunucu.serve_forever, daemon=True).start()
@@ -491,13 +575,19 @@ def main(argv=None):
     ag = K.Ag(a.model, a.derlenmis, a.arka)
     takip = Takip(a, ag, harita)
     ekran = Ekran(a)
-    yayin = Yayin(int(a.goster.split(":")[1])) if a.goster.startswith("web:") else None
+    dur, isci_th = threading.Event(), None
+    kaynak = Kaynak(a)
+    def _durdur(*_):
+        dur.set()
+        kaynak.dur = True
+    signal.signal(signal.SIGTERM, _durdur)
+    yayin = Yayin(int(a.goster.split(":")[1]), a.canli_kamera_url, _durdur) if a.goster.startswith("web:") else None
     pencere = a.goster == "pencere"
     kayit_dir = pathlib.Path(a.kayit) if a.kayit else None
 
-    def goster(e, no=None):
+    def goster(e, no=None, web_e=None):
         if yayin:
-            yayin.koy(e)
+            yayin.koy(e if web_e is None else web_e)
         if pencere:
             cv2.imshow("Sahin demo", e)
             if cv2.waitKey(1) & 0xFF in (27, ord("q")):
@@ -505,12 +595,6 @@ def main(argv=None):
         if kayit_dir and a.kayit_goruntu and no is not None:
             cv2.imwrite(str(kayit_dir / f"ekran_{no:05d}.jpg"), e, [cv2.IMWRITE_JPEG_QUALITY, 85])
 
-    kaynak = Kaynak(a)
-    dur, isci_th = threading.Event(), None
-    def _durdur(*_):
-        dur.set()
-        kaynak.dur = True
-    signal.signal(signal.SIGTERM, _durdur)
     try:
         if not kaynak.canli:
             for fr, t, ad in kaynak.sirali():
@@ -526,10 +610,10 @@ def main(argv=None):
             def isci():
                 son_no = -1
                 while not dur.is_set():
-                    fr, t, no = kaynak.en_son()
+                    fr, t, no = kaynak.en_son(yeni_cek=True)
                     if fr is None or no == son_no:
                         isleniyor.clear()
-                        time.sleep(0.01)
+                        time.sleep(0.02)
                         continue
                     isleniyor.set()
                     son_no = no
@@ -538,22 +622,22 @@ def main(argv=None):
                         f"{s['sure_ms']:.0f} ms")
             isci_th = threading.Thread(target=isci, daemon=True)
             isci_th.start()
-            sayac = 0
             son_islenen = -1
             son_cizim = 0.0
+            ayri_cam = bool(a.canli_kamera_url)
             while not dur.is_set() and not (kaynak.bitti and not isleniyor.is_set()):
                 d = takip.durum()
                 yeni_sonuc = d["sayac"]["islenen"] != son_islenen
                 simdi = time.perf_counter()
-                # Ekran: yeni konum gelince ANINDA, yoksa saniyede ~2 kez (10 Hz cizim+JPEG kartta +1,1 sn yiyordu).
-                # Diske goruntu kaydi (--kayit-goruntu): yalniz yeni konum karesinde 1 kez (disk + CPU tasarrufu).
-                if yeni_sonuc or simdi - son_cizim >= 0.5:
-                    fr, _, _ = kaynak.en_son()
-                    goster(ekran.ciz(fr, d), d["sayac"]["islenen"] if (a.kayit_goruntu and yeni_sonuc) else None)
+                # ayri_cam aciksa: kamera tarayicida dogrudan 30 FPS akar -> kart YALNIZ yeni konumda 1 kez harita cizer (%0 yuk!)
+                if yeni_sonuc or (not ayri_cam and simdi - son_cizim >= 0.5):
+                    fr, _, _ = kaynak.en_son(yeni_cek=False)
+                    web_e = ekran.ciz_harita(d) if ayri_cam else None
+                    tam_e = ekran.ciz(fr, d) if (not ayri_cam or pencere or (a.kayit_goruntu and yeni_sonuc)) else web_e
+                    goster(tam_e, d["sayac"]["islenen"] if (a.kayit_goruntu and yeni_sonuc) else None, web_e=web_e)
                     son_cizim = simdi
                     if yeni_sonuc:
                         son_islenen = d["sayac"]["islenen"]
-                    sayac += 1
                 time.sleep(0.05)
     except KeyboardInterrupt:
         pass
