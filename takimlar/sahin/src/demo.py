@@ -416,6 +416,7 @@ class Takip:
         self.vo_toplam = [0.0, 0.0, 0.0]   # kumulatif (x_m, y_m, yon) kaymasi (XFeat sirasindaki hareketi korumak icin)
         self.vo_konum = None               # [x_m, y_m, yon, yer_izi, son_t, guvenli]
         self.genis_deneme = 0              # genis aramada eski aciya (or. 27 deg) kilitlenmeyi onler
+        self.ardisik_red = 0               # ust uste red sayaci: 2 redde 15 sn beklemeden genise gec
         self.yazici = None
         if a.kayit:
             pathlib.Path(a.kayit).mkdir(parents=True, exist_ok=True)
@@ -470,18 +471,17 @@ class Takip:
             belirsizlik = max(a.takip_hata, 20.0 + 4.0 * max(0.0, t - sf[2]))
         else:
             belirsizlik = max(a.taban_hata, 20.0 + a.en_hiz * max(0.0, t - sf[2]))
-        if belirsizlik is None or belirsizlik > a.genis_esik:
-            # kalkis ya da uzun sure bulunamadi: basili alanin tamami (on eleme yok)
-            # Her yonden yakalama: 0/90/180/270 derece donusumlu denenir (son bilinen yon farkliysa basa eklenir)
+        if belirsizlik is None or belirsizlik > a.genis_esik or self.ardisik_red >= 2:
+            # kalkis, uzun sure ya da 2 ust uste red: 15 sn beklemeden basili alanin tamaminda 4 yonlu arama
             b.on_eleme, b.pencere = "kapali", max(gen, yuk) + 40
             o = (x0 + gen / 2, y0 + yuk / 2)
             belirsizlik = None
             adaylar = [a.yon % 360.0, (a.yon + 90.0) % 360.0, (a.yon + 180.0) % 360.0, (a.yon + 270.0) % 360.0]
             fark0 = abs(((self.yon - a.yon + 180.0) % 360.0) - 180.0)
-            if fark0 > 15.0 and self.son_fix is not None:
+            if fark0 > 15.0 and self.son_fix is not None and self.ardisik_red < 2:
                 adaylar = [self.yon % 360.0] + adaylar
             yon_t = adaylar[self.genis_deneme % len(adaylar)]
-            if self.genis_deneme > 0:
+            if self.genis_deneme > 0 or self.ardisik_red >= 2:
                 iz_t = a.yer_izi
             self.genis_deneme += 1
         elif vo_var:
@@ -521,6 +521,7 @@ class Takip:
                 x, y = m[0] * gsd, m[1] * gsd
                 satir.update(x_m=round(x, 2), y_m=round(y, 2))
                 self.sayac["kabul"] += 1
+                self.ardisik_red = 0
                 self.son_fix = (x, y, t)
                 self.iz.append((x, y))
                 if self.a.yon_takip == "acik" and H is not None:
@@ -538,6 +539,7 @@ class Takip:
                 dvyon = self.vo_toplam[2] - vo_bas[2]
                 self.vo_konum = [x + dvx, y + dvy, (self.yon + dvyon) % 360.0, self.yer_izi, t, True]
             else:
+                self.ardisik_red += 1
                 if self.iz and self.iz[-1] is not None:
                     self.iz.append(None)                               # bulunamayan kare: iz cizgisi burada kopar
                 # Daraltilmis VO tahmini tutmadiysa bir sonraki karede normal cembere don
@@ -812,7 +814,7 @@ class Yayin:
                             "x.strokeStyle='#00e5ff';x.lineWidth=3;x.beginPath();x.arc(u,v,9,0,6.29);x.stroke();}"
                             "else{sm=null;}}"
                             "requestAnimationFrame(kareCiz);"
-                            "setInterval(()=>{fetch('/durum.json').then(r=>r.json()).then(d=>{sonD=d;yaziGuncelle(d);}).catch(()=>{});},85);"
+                            "setInterval(()=>{fetch('/durum.json').then(r=>r.json()).then(d=>{sonD=d;yaziGuncelle(d);}).catch(()=>{});},150);"
                             "</script></body></html>"
                         ).encode("utf-8")
                     else:
@@ -904,7 +906,7 @@ def main(argv=None):
                         gri, t = kaynak.en_son_gri_kucuk()
                         if gri is not None:
                             takip.vo_guncelle(gri, t)
-                        kalan = 0.09 - (time.perf_counter() - t0)
+                        kalan = 0.18 - (time.perf_counter() - t0)
                         if kalan > 0:
                             time.sleep(kalan)
                 vo_th = threading.Thread(target=vo_isci, daemon=True)
