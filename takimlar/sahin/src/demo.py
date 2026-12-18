@@ -472,12 +472,17 @@ class Takip:
             belirsizlik = max(a.taban_hata, 20.0 + a.en_hiz * max(0.0, t - sf[2]))
         if belirsizlik is None or belirsizlik > a.genis_esik:
             # kalkis ya da uzun sure bulunamadi: basili alanin tamami (on eleme yok)
-            # Eski yonde (or. 27 deg) kilitlenip kalmamak icin son yon ile baslangic yonu (0 deg) donusumlu denenir
+            # Her yonden yakalama: 0/90/180/270 derece donusumlu denenir (son bilinen yon farkliysa basa eklenir)
             b.on_eleme, b.pencere = "kapali", max(gen, yuk) + 40
             o = (x0 + gen / 2, y0 + yuk / 2)
             belirsizlik = None
-            if self.genis_deneme % 2 == 1:
-                yon_t, iz_t = a.yon, a.yer_izi
+            adaylar = [a.yon % 360.0, (a.yon + 90.0) % 360.0, (a.yon + 180.0) % 360.0, (a.yon + 270.0) % 360.0]
+            fark0 = abs(((self.yon - a.yon + 180.0) % 360.0) - 180.0)
+            if fark0 > 15.0 and self.son_fix is not None:
+                adaylar = [self.yon % 360.0] + adaylar
+            yon_t = adaylar[self.genis_deneme % len(adaylar)]
+            if self.genis_deneme > 0:
+                iz_t = a.yer_izi
             self.genis_deneme += 1
         elif vo_var:
             b.on_eleme, b.onceki_hata = "acik", belirsizlik
@@ -771,10 +776,22 @@ class Yayin:
                             "</div></div>"
                             "<script>"
                             "const c=document.getElementById('c'),x=c.getContext('2d'),img=new Image();"
-                            "let yuk=false; img.onload=()=>{yuk=true; x.drawImage(img,0,0,c.width,c.height);}; img.src='/harita.jpg';"
+                            "let yuk=false, sonD=null, sm=null;"
+                            "img.onload=()=>{yuk=true; x.drawImage(img,0,0,c.width,c.height);}; img.src='/harita.jpg';"
                             "function px(a,mx,my){return [(mx-a[0])*c.width/a[2], (my-a[1])*c.height/a[3]];}"
-                            "function ciz(d){if(!yuk||!d.alan)return; x.drawImage(img,0,0,c.width,c.height);"
-                            "const a=d.alan,s=c.width/a[2];"
+                            "function aciLerp(a,b,t){let d=((b-a+540)%360)-180; return (a+d*t+360)%360;}"
+                            "function yaziGuncelle(d){"
+                            "const b=document.getElementById('b'),d1=document.getElementById('d1'),d2=document.getElementById('d2');"
+                            "if(d.islenen===0){b.style.color='#fff';b.textContent='Bekleniyor: ilk kare isleniyor...';}"
+                            "else if(d.kabul){b.style.color='#00ff66';const tx=d.vo_aktif?d.vo_x:d.x_m,ty=d.vo_aktif?d.vo_y:d.y_m;"
+                            "b.textContent=`BULUNDU  x=${Math.round(tx)} m  y=${Math.round(ty)} m   oy ${d.oy} (esik 60)`;}"
+                            "else if(d.vo_aktif){b.style.color='#00e5ff';"
+                            "b.textContent=`GORSEL TAKIP  x=${Math.round(d.vo_x)} m  y=${Math.round(d.vo_y)} m  (harita kilidi tazeleniyor)`;}"
+                            "else{b.style.color='#ff9800';b.textContent=`BILMIYORUM  oy ${d.oy} < 60  -> konum uydurulmaz`;}"
+                            "d1.textContent=`arama: ${d.yontem||'-'}${d.yaricap_m?' (R='+Math.round(d.yaricap_m)+' m)':''}  yon ${Math.round(d.yon)} deg  yer izi ${Math.round(d.yer_izi)} m`;"
+                            "d2.textContent=`harita kilidi: ${d.sure_ms} ms (ag ${d.ag_ms} ms, ${d.hizlandirici?'C7x':'CPU'})  |  kare ${d.islenen}  kabul ${d.kabul_say}`;}"
+                            "function kareCiz(){requestAnimationFrame(kareCiz); const d=sonD; if(!yuk||!d||!d.alan)return;"
+                            "x.drawImage(img,0,0,c.width,c.height); const a=d.alan,s=c.width/a[2];"
                             "x.strokeStyle='#00c800';x.lineWidth=2.5;x.beginPath();let ac=false;"
                             "for(const p of (d.iz||[])){if(!p){ac=false;continue;}const [u,v]=px(a,p[0],p[1]);"
                             "if(!ac){x.moveTo(u,v);ac=true;}else x.lineTo(u,v);}x.stroke();"
@@ -786,21 +803,16 @@ class Yayin:
                             "else if(d.son_fix){const[u,v]=px(a,d.son_fix[0],d.son_fix[1]);x.strokeStyle='#ff8c00';x.lineWidth=2;"
                             "x.beginPath();x.arc(u,v,7,0,6.29);x.stroke();"
                             "if(d.belirsizlik){x.lineWidth=1;x.beginPath();x.arc(u,v,d.belirsizlik*s,0,6.29);x.stroke();}}"
-                            "if(d.vo_aktif&&d.vo_x!=null){const[u,v]=px(a,d.vo_x,d.vo_y);"
-                            "const gw=d.vo_iz*s, gh=gw*0.75, rad=(d.vo_yon||0)*Math.PI/180;"
+                            "if(d.vo_aktif&&d.vo_x!=null){"
+                            "if(!sm||Math.hypot(d.vo_x-sm.x,d.vo_y-sm.y)>150){sm={x:d.vo_x,y:d.vo_y,yon:d.vo_yon||0,iz:d.vo_iz||350};}"
+                            "else{sm.x+=(d.vo_x-sm.x)*0.30; sm.y+=(d.vo_y-sm.y)*0.30; sm.yon=aciLerp(sm.yon,d.vo_yon||0,0.30); sm.iz+=(d.vo_iz-sm.iz)*0.25;}"
+                            "const[u,v]=px(a,sm.x,sm.y), gw=sm.iz*s, gh=gw*0.75, rad=sm.yon*Math.PI/180;"
                             "x.save();x.translate(u,v);x.rotate(rad);x.strokeStyle='#00e5ff';x.lineWidth=2;"
                             "x.strokeRect(-gw/2,-gh/2,gw,gh);x.restore();"
                             "x.strokeStyle='#00e5ff';x.lineWidth=3;x.beginPath();x.arc(u,v,9,0,6.29);x.stroke();}"
-                            "const b=document.getElementById('b'),d1=document.getElementById('d1'),d2=document.getElementById('d2');"
-                            "if(d.islenen===0){b.style.color='#fff';b.textContent='Bekleniyor: ilk kare isleniyor...';}"
-                            "else if(d.kabul){b.style.color='#00ff66';const tx=d.vo_aktif?d.vo_x:d.x_m,ty=d.vo_aktif?d.vo_y:d.y_m;"
-                            "b.textContent=`BULUNDU  x=${Math.round(tx)} m  y=${Math.round(ty)} m   oy ${d.oy} (esik 60)`;}"
-                            "else if(d.vo_aktif){b.style.color='#00e5ff';"
-                            "b.textContent=`GORSEL TAKIP  x=${Math.round(d.vo_x)} m  y=${Math.round(d.vo_y)} m  (son harita kilidi tazeleniyor)`;}"
-                            "else{b.style.color='#ff9800';b.textContent=`BILMIYORUM  oy ${d.oy} < 60  -> konum uydurulmaz`;}"
-                            "d1.textContent=`arama: ${d.yontem||'-'}${d.yaricap_m?' (R='+Math.round(d.yaricap_m)+' m)':''}  yon ${Math.round(d.yon)} deg  yer izi ${Math.round(d.yer_izi)} m`;"
-                            "d2.textContent=`harita kilidi: ${d.sure_ms} ms (ag ${d.ag_ms} ms, ${d.hizlandirici?'C7x':'CPU'})  |  kare ${d.islenen}  kabul ${d.kabul_say}`;}"
-                            "setInterval(()=>{fetch('/durum.json').then(r=>r.json()).then(ciz).catch(()=>{});},120);"
+                            "else{sm=null;}}"
+                            "requestAnimationFrame(kareCiz);"
+                            "setInterval(()=>{fetch('/durum.json').then(r=>r.json()).then(d=>{sonD=d;yaziGuncelle(d);}).catch(()=>{});},85);"
                             "</script></body></html>"
                         ).encode("utf-8")
                     else:
@@ -892,7 +904,7 @@ def main(argv=None):
                         gri, t = kaynak.en_son_gri_kucuk()
                         if gri is not None:
                             takip.vo_guncelle(gri, t)
-                        kalan = 0.16 - (time.perf_counter() - t0)
+                        kalan = 0.09 - (time.perf_counter() - t0)
                         if kalan > 0:
                             time.sleep(kalan)
                 vo_th = threading.Thread(target=vo_isci, daemon=True)
