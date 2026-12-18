@@ -50,6 +50,13 @@ def secenekler(argv=None):
     an.add_argument("--en-hiz", type=float, default=20.0, help="kameranin en hizli hareketi (arazi m/sn); belirsizlik buyumesi")
     an.add_argument("--taban-hata", type=float, default=75.0, help="onceki konum hatasinin alt siniri (m; sinavlarla ayni)")
     an.add_argument("--genis-esik", type=float, default=250.0, help="belirsizlik bunu asarsa butun alanda genis arama (m)")
+    an.add_argument("--top-k", type=int, default=4096, help="sorgu karesinden alinan en guclu nokta sayisi (canlida 1536 hizli)")
+    an.add_argument("--harita-seyrek", type=int, default=0,
+                    help="harita noktalarini NxN piksellik hucrede 1 noktaya seyrelt (0=tam, canlida 8 hizli)")
+    an.add_argument("--gorsel-takip", choices=["acik", "kapali"], default="kapali",
+                    help="iki kare arasi hafif optik akisla anlik konum takibi (hareket kopmasini onler)")
+    an.add_argument("--takip-hata", type=float, default=45.0,
+                    help="gorsel takip aktif ve guvenliyken yerel arama taban hatasi (m)")
     an.add_argument("--kare-arasi", type=float, default=2.0, help="dosya/klasor kaynaginda kareler arasi varsayilan sure (sn)")
     an.add_argument("--goster", default="web:8080", help="web:PORT | pencere | yok")
     an.add_argument("--canli-kamera-url", default=None,
@@ -94,6 +101,78 @@ def hazirla(fr, kirp):
     if img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     return img, (x0, y0, cw, ch)
+
+
+def harita_seyrelt(nokta, tanim, hucre_px):
+    """Harita noktalarini hucre_px x hucre_px izgarada hucre basina 1 noktaya seyreltir (uzamsal dengeli)."""
+    if hucre_px <= 0:
+        return nokta, tanim
+    gx = (nokta[:, 0] // hucre_px).astype(np.int64)
+    gy = (nokta[:, 1] // hucre_px).astype(np.int64)
+    anahtar = gy * 100000 + gx
+    _, ilk = np.unique(anahtar, return_index=True)
+    ilk.sort()
+    return nokta[ilk], tanim[ilk]
+
+
+def hazirla_gri_kucuk(fr, kirp):
+    """Gorsel takip (optik akis) icin kirpilmis 320x240 gri kare (~1 ms)."""
+    x0, y0, cw, ch = kirp_kutusu(*fr.shape[:2], kirp)
+    kes = fr[y0:y0 + ch, x0:x0 + cw]
+    if kes.ndim == 3:
+        kes = cv2.cvtColor(kes, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(kes, (320, 240), interpolation=cv2.INTER_AREA)
+
+
+class GorselTakip:
+    """Iki ardisik kare arasindaki kayma, donme ve olcek degisimini LK optik akis + RANSAC ile olcer (~15 ms)."""
+
+    def __init__(self, kirp=1.0):
+        self.kirp = kirp
+        self.onceki = None
+
+    def sifirla(self):
+        self.onceki = None
+
+    def adim(self, fr, yon_derece, yer_izi_m):
+        """-> (dmx, dmy, dyon_derece, olcek_s, inlier) ya da None (ilk kare / guvenilmez)."""
+        gri = hazirla_gri_kucuk(fr, self.kirp)
+        if self.onceki is None:
+            self.onceki = gri
+            return None
+        p0 = cv2.goodFeaturesToTrack(self.onceki, maxCorners=100, qualityLevel=0.02, minDistance=12)
+        if p0 is None or len(p0) < 15:
+            self.onceki = gri
+            return None
+        p1, st, _ = cv2.calcOpticalFlowPyrLK(self.onceki, gri, p0, None, winSize=(21, 21), maxLevel=3)
+        self.onceki = gri
+        if p1 is None or st is None:
+            return None
+        ok = st.ravel() == 1
+        if int(ok.sum()) < 15:
+            return None
+        M, inl = cv2.estimateAffinePartial2D(p0[ok], p1[ok], method=cv2.RANSAC, ransacReprojThreshold=3.0)
+        if M is None or inl is None:
+            return None
+        n_inl = int(inl.sum())
+        if n_inl < 15:
+            return None
+        s = math.hypot(M[0, 0], M[1, 0])
+        if not (0.80 <= s <= 1.25):
+            return None
+        cx, cy = 160.0, 120.0
+        nx = M[0, 0] * cx + M[0, 1] * cy + M[0, 2]
+        ny = M[1, 0] * cx + M[1, 1] * cy + M[1, 2]
+        dx_px, dy_px = cx - nx, cy - ny
+        if math.hypot(dx_px, dy_px) > 100.0:
+            return None
+        d_yon = -math.degrees(math.atan2(M[1, 0], M[0, 0]))
+        mpp = yer_izi_m / 320.0
+        rad = math.radians(yon_derece)
+        c, sn = math.cos(rad), math.sin(rad)
+        dmx = (c * dx_px - sn * dy_px) * mpp
+        dmy = (sn * dx_px + c * dy_px) * mpp
+        return dmx, dmy, d_yon, s, n_inl
 
 
 class Kaynak:
@@ -275,6 +354,20 @@ class Kaynak:
                 self._cozulen_no = no
         return self.son
 
+    def en_son_gri_kucuk(self):
+        """Gorsel takip icin kucuk gri kare (~1,5 ms: libjpeg 1/4 olcekli okuma)."""
+        if getattr(self, "tek_kare", False):
+            try:
+                with urllib.request.urlopen(self.ag_adres, timeout=2) as resp:
+                    jpg = resp.read()
+                t = time.time()
+                gri = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_4)
+                return gri, t
+            except Exception:
+                return None, 0.0
+        fr, t, _ = self.en_son(yeni_cek=False)
+        return fr, t
+
     def sirali(self):
         """(kare, zaman_sn, ad) uretir; zaman yapay: sira x --kare-arasi."""
         if self.dosyalar is not None:
@@ -312,12 +405,16 @@ class Takip:
     def __init__(self, a, ag, harita):
         self.a, self.ag, self.harita = a, ag, harita
         self.temel = K.secenekler(["--test-seti", "-", "--cikti", "-"])   # konum.py'nin varsayilanlari, aynen
+        self.temel.top_k = a.top_k
         self.yon, self.yer_izi = a.yon, a.yer_izi
         self.son_fix = None                # (x_m, y_m, zaman)
         self.iz = []                       # kabul edilen konumlar (x, y)
         self.son = None                    # son sonuc (ekran icin)
         self.sayac = dict(islenen=0, kabul=0)
         self.kilit = threading.Lock()
+        self.vo = GorselTakip(a.kirp) if a.gorsel_takip == "acik" else None
+        self.vo_toplam = [0.0, 0.0, 0.0]   # kumulatif (x_m, y_m, yon) kaymasi (XFeat sirasindaki hareketi korumak icin)
+        self.vo_konum = None               # [x_m, y_m, yon, yer_izi, son_t, guvenli]
         self.yazici = None
         if a.kayit:
             pathlib.Path(a.kayit).mkdir(parents=True, exist_ok=True)
@@ -325,22 +422,71 @@ class Takip:
             self.yazici = csv.DictWriter(self.f, fieldnames=self.ALANLAR)
             self.yazici.writeheader()
 
+    def vo_guncelle(self, fr, t):
+        """Hafif gorsel takip adimi: son harita kilidi guncelse anlik konumu kaydirir."""
+        if self.vo is None or fr is None:
+            return
+        with self.kilit:
+            sf = self.son_fix
+            vk = list(self.vo_konum) if self.vo_konum is not None else None
+        if sf is None or (t - sf[2]) > 6.0:
+            self.vo.sifirla()
+            with self.kilit:
+                if self.vo_konum is not None:
+                    self.vo_konum[5] = False
+            return
+        yon = vk[2] if vk is not None else self.yon
+        iz_m = vk[3] if vk is not None else self.yer_izi
+        res = self.vo.adim(fr, yon, iz_m)
+        if res is None:
+            return
+        dmx, dmy, dyon, s, _ = res
+        x0, y0, gen, yuk = self.a.alan
+        with self.kilit:
+            self.vo_toplam[0] += dmx
+            self.vo_toplam[1] += dmy
+            self.vo_toplam[2] += dyon
+            if self.vo_konum is not None:
+                nx = max(x0 - 200.0, min(x0 + gen + 200.0, self.vo_konum[0] + dmx))
+                ny = max(y0 - 200.0, min(y0 + yuk + 200.0, self.vo_konum[1] + dmy))
+                nyon = (self.vo_konum[2] + dyon) % 360.0 if self.a.yon_takip == "acik" else self.vo_konum[2]
+                niz = self.vo_konum[3] / s if self.a.olcek_takip == "acik" else self.vo_konum[3]
+                niz = max(0.6 * self.a.yer_izi, min(1.6 * self.a.yer_izi, niz))
+                self.vo_konum = [nx, ny, nyon, niz, t, True]
+
     def ipucu_kur(self, t):
         a, b = self.a, argparse.Namespace(**vars(self.temel))
         x0, y0, gen, yuk = a.alan
-        belirsizlik = None if self.son_fix is None else max(a.taban_hata, 20.0 + a.en_hiz * (t - self.son_fix[2]))
+        with self.kilit:
+            sf = self.son_fix
+            vk = list(self.vo_konum) if self.vo_konum is not None else None
+            yon_t, iz_t = self.yon, self.yer_izi
+        vo_var = vk is not None and vk[5] and sf is not None and (t - sf[2]) <= 6.0
+        if sf is None:
+            belirsizlik = None
+        elif vo_var:
+            # Gorsel takip konumu tasiyor: taban hata daha dar, belirsizlik cok yavas buyur
+            belirsizlik = max(a.takip_hata, 20.0 + 4.0 * max(0.0, t - sf[2]))
+        else:
+            belirsizlik = max(a.taban_hata, 20.0 + a.en_hiz * max(0.0, t - sf[2]))
         if belirsizlik is None or belirsizlik > a.genis_esik:
             # kalkis ya da uzun sure bulunamadi: basili alanin tamami (on eleme yok)
             b.on_eleme, b.pencere = "kapali", max(gen, yuk) + 40
             o = (x0 + gen / 2, y0 + yuk / 2)
             belirsizlik = None
+        elif vo_var:
+            b.on_eleme, b.onceki_hata = "acik", belirsizlik
+            o = (vk[0], vk[1])
+            yon_t, iz_t = vk[2], vk[3]
         else:
             b.on_eleme, b.onceki_hata = "acik", belirsizlik
-            o = self.son_fix[:2]
-        ipucu = dict(yon_tahmin_derece=self.yon, yer_izi_tahmin_m=self.yer_izi, onceki_x_m=o[0], onceki_y_m=o[1])
+            o = sf[:2]
+        ipucu = dict(yon_tahmin_derece=yon_t, yer_izi_tahmin_m=iz_t, onceki_x_m=o[0], onceki_y_m=o[1])
         return ipucu, b, belirsizlik
 
     def isle(self, fr, t, ad=""):
+        with self.kilit:
+            vo_bas = tuple(self.vo_toplam)
         img, _ = hazirla(fr, self.a.kirp)
         ipucu, b, belirsizlik = self.ipucu_kur(t)
         s = K.konum_bul(self.ag, img, ipucu, self.harita, b)
@@ -348,7 +494,7 @@ class Takip:
         H = s.pop("donusum")
         m = s.pop("merkez_px")
         satir = dict(kare_no=self.sayac["islenen"], ad=ad, zaman_sn=round(t, 3), kabul=int(s["kabul"]),
-                     yon_derece=round(self.yon, 2), yer_izi_m=round(self.yer_izi, 1),
+                     yon_derece=round(ipucu["yon_tahmin_derece"], 2), yer_izi_m=round(ipucu["yer_izi_tahmin_m"], 1),
                      onceki_x_m=round(ipucu["onceki_x_m"], 2), onceki_y_m=round(ipucu["onceki_y_m"], 2),
                      onceki_hata_m="" if belirsizlik is None else round(belirsizlik, 1),
                      **{k: (round(v, 3) if isinstance(v, float) else ("" if v is None else v))
@@ -365,21 +511,26 @@ class Takip:
                 self.sayac["kabul"] += 1
                 self.son_fix = (x, y, t)
                 self.iz.append((x, y))
-                # yon/olcek YALNIZ kabul edilen kareden guncellenir (19.12'de reddedilen karenin olcek=0'i
-                # yer izini 0'a indirmis, sonraki 433 kare bos islenmisti)
                 if self.a.yon_takip == "acik" and H is not None:
                     self.yon = bulunan_yon(H)
                 if self.a.olcek_takip == "acik":
                     o = float(s["olcek"])
-                    yeni = self.yer_izi * o
-                    # Mutlak sinir yeterli (konum.py kabul_mu zaten 0.6<o<1.6 korur); eski 0.75<=o<=1.33
-                    # siniri yer izi 437 m'ye kayinca dogru 0.698/0.739 duzeltmelerini reddedip kendini kilitliyordu
+                    yeni = ipucu["yer_izi_tahmin_m"] * o
                     if 0.6 * self.a.yer_izi <= yeni <= 1.6 * self.a.yer_izi:
                         self.yer_izi = yeni
                     else:
                         log(f"UYARI: yer izi {yeni:.0f} m (olcek {o:.3f}) sinir disi, {self.yer_izi:.0f} m'de birakildi")
-            elif self.iz and self.iz[-1] is not None:
-                self.iz.append(None)                               # bulunamayan kare: iz cizgisi burada kopar
+                # XFeat calisirken biriken VO hareketini ekle ki canli takip geriye sicramasin
+                dvx = self.vo_toplam[0] - vo_bas[0]
+                dvy = self.vo_toplam[1] - vo_bas[1]
+                dvyon = self.vo_toplam[2] - vo_bas[2]
+                self.vo_konum = [x + dvx, y + dvy, (self.yon + dvyon) % 360.0, self.yer_izi, t, True]
+            else:
+                if self.iz and self.iz[-1] is not None:
+                    self.iz.append(None)                               # bulunamayan kare: iz cizgisi burada kopar
+                # Daraltilmis VO tahmini tutmadiysa bir sonraki karede normal cembere don
+                if self.vo_konum is not None:
+                    self.vo_konum[5] = False
             self.son = dict(satir=satir, kose_m=kose_m if s["kabul"] else None, belirsizlik=belirsizlik,
                             onceki=(ipucu["onceki_x_m"], ipucu["onceki_y_m"]), hizlandirici=self.ag.hizlandirici)
         if self.yazici:
@@ -389,7 +540,41 @@ class Takip:
 
     def durum(self):
         with self.kilit:
-            return dict(son=self.son, iz=list(self.iz), sayac=dict(self.sayac), son_fix=self.son_fix)
+            return dict(son=self.son, iz=list(self.iz), sayac=dict(self.sayac), son_fix=self.son_fix,
+                        vo_konum=list(self.vo_konum) if self.vo_konum is not None else None)
+
+    def durum_json(self):
+        d = self.durum()
+        son = d["son"]
+        satir = son["satir"] if son else None
+        vk = d["vo_konum"]
+        simdi = time.time()
+        vo_aktif = bool(vk is not None and vk[5] and d["son_fix"] is not None and (simdi - d["son_fix"][2]) <= 6.0)
+        return dict(
+            alan=self.a.alan,
+            islenen=d["sayac"]["islenen"],
+            kabul_say=d["sayac"]["kabul"],
+            kabul=bool(satir and satir["kabul"]),
+            x_m=satir.get("x_m") if (satir and satir["kabul"]) else None,
+            y_m=satir.get("y_m") if (satir and satir["kabul"]) else None,
+            oy=int(satir["inlier"]) if satir else 0,
+            sure_ms=round(float(satir["sure_ms"]), 0) if satir else 0,
+            ag_ms=round(float(satir["ag_ms"]), 0) if satir else 0,
+            yontem=satir["yontem"] if satir else "",
+            yaricap_m=float(satir["yaricap_m"]) if (satir and satir["yaricap_m"] != "") else None,
+            yon=float(satir["yon_derece"]) if satir else self.yon,
+            yer_izi=float(satir["yer_izi_m"]) if satir else self.yer_izi,
+            hizlandirici=bool(son["hizlandirici"]) if son else False,
+            son_fix=list(d["son_fix"][:2]) if d["son_fix"] else None,
+            belirsizlik=son["belirsizlik"] if son else None,
+            kose_m=[[round(float(p[0]), 1), round(float(p[1]), 1)] for p in son["kose_m"]] if (son and son["kose_m"] is not None) else None,
+            iz=[[round(p[0], 1), round(p[1], 1)] if p is not None else None for p in d["iz"][-120:]],
+            vo_aktif=vo_aktif,
+            vo_x=round(vk[0], 1) if vo_aktif else None,
+            vo_y=round(vk[1], 1) if vo_aktif else None,
+            vo_yon=round(vk[2], 1) if vo_aktif else None,
+            vo_iz=round(vk[3], 1) if vo_aktif else None,
+        )
 
 
 class Ekran:
@@ -487,21 +672,44 @@ class Ekran:
 
 
 class Yayin:
-    """Tarayicidan izlenen akis (MJPEG): http://<kart>:PORT/ . Ek paket gerekmez (python http.server)."""
+    """Tarayicidan izlenen akis (MJPEG veya canli HTML5 Canvas + JSON): http://<kart>:PORT/ ."""
 
-    def __init__(self, port, canli_kamera_url=None, dur_cb=None):
+    def __init__(self, port, canli_kamera_url=None, dur_cb=None, harita_img=None, durum_cb=None):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         yayin = self
         self.jpg, self.kilit, self.yeni = None, threading.Lock(), threading.Condition()
         self.canli_kamera_url = canli_kamera_url
         self.dur_cb = dur_cb
+        self.durum_cb = durum_cb
+        self.harita_jpg = None
+        if harita_img is not None:
+            _, hb = cv2.imencode(".jpg", harita_img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            self.harita_jpg = hb.tobytes()
+            self.hw, self.hh = harita_img.shape[1], harita_img.shape[0]
+        else:
+            self.hw, self.hh = 720, 487
 
         class Isleyici(BaseHTTPRequestHandler):
             def log_message(self, *x):
                 pass
 
             def do_GET(self):
-                if self.path.startswith("/dur"):
+                if self.path.startswith("/durum.json"):
+                    veri = json.dumps(yayin.durum_cb() if yayin.durum_cb else {}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(veri)))
+                    self.end_headers()
+                    self.wfile.write(veri)
+                elif self.path.startswith("/harita.jpg") and yayin.harita_jpg is not None:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Cache-Control", "max-age=3600")
+                    self.send_header("Content-Length", str(len(yayin.harita_jpg)))
+                    self.end_headers()
+                    self.wfile.write(yayin.harita_jpg)
+                elif self.path.startswith("/dur"):
                     if yayin.dur_cb:
                         yayin.dur_cb()
                     self.send_response(200)
@@ -538,14 +746,55 @@ class Yayin:
                             ".cam img{width:100%;display:block}"
                             ".cerceve{position:absolute;top:0;bottom:0;left:50%;transform:translateX(-50%);"
                             "aspect-ratio:4/3;height:100%;border:3px solid #ffd400;box-sizing:border-box;pointer-events:none}"
-                            ".map{flex:1.15;max-width:52%}.map img{width:100%;display:block}"
-                            ".alt{font-size:13px;color:#bbb;margin-top:6px}</style></head><body>"
+                            ".map{flex:1.15;max-width:52%}canvas{width:100%;display:block;border-radius:4px}"
+                            ".alt{font-size:13px;color:#bbb;margin-top:6px}"
+                            ".durum{margin-top:8px;padding:10px 12px;background:#262626;border-radius:6px;line-height:1.5}"
+                            ".bas{font-size:19px;font-weight:700}.det{font-size:14px;color:#ddd}</style></head><body>"
                             "<h2>SAHIN | GNSS'siz gorsel konum | T3 Gemstone O1 kartinda canli</h2>"
                             "<div class='row'>"
                             f"<div class='cam'><img src='{yayin.canli_kamera_url}'><div class='cerceve'></div>"
                             "<div class='alt'>canli kamera (sari cerceve = kullanilan 4:3 bolge)</div></div>"
-                            "<div class='map'><img src='/akis'></div>"
-                            "</div></body></html>"
+                            "<div class='map'>"
+                            f"<canvas id='c' width='{yayin.hw}' height='{yayin.hh}'></canvas>"
+                            "<div class='alt'>kartta sakli harita: SWISSIMAGE 2021 (c) swisstopo | basili kagit: 2024 "
+                            "| <span style='color:#ff4444'>&#9679; harita kilidi</span> "
+                            "<span style='color:#00e5ff'>&#9675; anlik gorsel takip</span></div>"
+                            "<div class='durum'><div id='b' class='bas'>Bekleniyor...</div>"
+                            "<div id='d1' class='det'></div><div id='d2' class='det'></div></div>"
+                            "</div></div>"
+                            "<script>"
+                            "const c=document.getElementById('c'),x=c.getContext('2d'),img=new Image();"
+                            "let yuk=false; img.onload=()=>{yuk=true; x.drawImage(img,0,0,c.width,c.height);}; img.src='/harita.jpg';"
+                            "function px(a,mx,my){return [(mx-a[0])*c.width/a[2], (my-a[1])*c.height/a[3]];}"
+                            "function ciz(d){if(!yuk||!d.alan)return; x.drawImage(img,0,0,c.width,c.height);"
+                            "const a=d.alan,s=c.width/a[2];"
+                            "x.strokeStyle='#00c800';x.lineWidth=2.5;x.beginPath();let ac=false;"
+                            "for(const p of (d.iz||[])){if(!p){ac=false;continue;}const [u,v]=px(a,p[0],p[1]);"
+                            "if(!ac){x.moveTo(u,v);ac=true;}else x.lineTo(u,v);}x.stroke();"
+                            "x.fillStyle='#00ff00';for(const p of (d.iz||[])){if(!p)continue;const[u,v]=px(a,p[0],p[1]);"
+                            "x.beginPath();x.arc(u,v,3,0,6.29);x.fill();}"
+                            "if(d.kose_m){x.strokeStyle='#ffff00';x.lineWidth=2;x.beginPath();"
+                            "d.kose_m.forEach((p,i)=>{const[u,v]=px(a,p[0],p[1]);i?x.lineTo(u,v):x.moveTo(u,v);});x.closePath();x.stroke();}"
+                            "if(d.kabul&&d.x_m!=null){const[u,v]=px(a,d.x_m,d.y_m);x.fillStyle='#ff2222';x.beginPath();x.arc(u,v,6.5,0,6.29);x.fill();}"
+                            "else if(d.son_fix){const[u,v]=px(a,d.son_fix[0],d.son_fix[1]);x.strokeStyle='#ff8c00';x.lineWidth=2;"
+                            "x.beginPath();x.arc(u,v,7,0,6.29);x.stroke();"
+                            "if(d.belirsizlik){x.lineWidth=1;x.beginPath();x.arc(u,v,d.belirsizlik*s,0,6.29);x.stroke();}}"
+                            "if(d.vo_aktif&&d.vo_x!=null){const[u,v]=px(a,d.vo_x,d.vo_y);"
+                            "const gw=d.vo_iz*s, gh=gw*0.75, rad=(d.vo_yon||0)*Math.PI/180;"
+                            "x.save();x.translate(u,v);x.rotate(rad);x.strokeStyle='#00e5ff';x.lineWidth=2;"
+                            "x.strokeRect(-gw/2,-gh/2,gw,gh);x.restore();"
+                            "x.strokeStyle='#00e5ff';x.lineWidth=3;x.beginPath();x.arc(u,v,9,0,6.29);x.stroke();}"
+                            "const b=document.getElementById('b'),d1=document.getElementById('d1'),d2=document.getElementById('d2');"
+                            "if(d.islenen===0){b.style.color='#fff';b.textContent='Bekleniyor: ilk kare isleniyor...';}"
+                            "else if(d.kabul){b.style.color='#00ff66';const tx=d.vo_aktif?d.vo_x:d.x_m,ty=d.vo_aktif?d.vo_y:d.y_m;"
+                            "b.textContent=`BULUNDU  x=${Math.round(tx)} m  y=${Math.round(ty)} m   oy ${d.oy} (esik 60)`;}"
+                            "else if(d.vo_aktif){b.style.color='#00e5ff';"
+                            "b.textContent=`GORSEL TAKIP  x=${Math.round(d.vo_x)} m  y=${Math.round(d.vo_y)} m  (son harita kilidi tazeleniyor)`;}"
+                            "else{b.style.color='#ff9800';b.textContent=`BILMIYORUM  oy ${d.oy} < 60  -> konum uydurulmaz`;}"
+                            "d1.textContent=`arama: ${d.yontem||'-'}${d.yaricap_m?' (R='+Math.round(d.yaricap_m)+' m)':''}  yon ${Math.round(d.yon)} deg  yer izi ${Math.round(d.yer_izi)} m`;"
+                            "d2.textContent=`harita kilidi: ${d.sure_ms} ms (ag ${d.ag_ms} ms, ${d.hizlandirici?'C7x':'CPU'})  |  kare ${d.islenen}  kabul ${d.kabul_say}`;}"
+                            "setInterval(()=>{fetch('/durum.json').then(r=>r.json()).then(ciz).catch(()=>{});},120);"
+                            "</script></body></html>"
                         ).encode("utf-8")
                     else:
                         html = b"<html><body style='margin:0;background:#1e1e1e'><img src='/akis' style='width:100%'></body></html>"
@@ -570,23 +819,28 @@ def main(argv=None):
     log(f"yer izi {a.yer_izi:.0f} m (kullanilan bolge genisligi, arazi), baslangic yonu {a.yon:.0f} deg, alan {a.alan}")
     z = np.load(a.harita)
     H_nokta, H_tanim, gsd = z["nokta"].astype(np.float32), z["tanim"].astype(np.float32), float(z["gsd"])
+    if a.harita_seyrek > 0:
+        eski_n = len(H_nokta)
+        H_nokta, H_tanim = harita_seyrelt(H_nokta, H_tanim, a.harita_seyrek)
+        log(f"harita seyreltildi ({a.harita_seyrek} px): {eski_n} -> {len(H_nokta)} nokta | top_k={a.top_k} | gorsel_takip={a.gorsel_takip}")
     temel = K.secenekler(["--test-seti", "-", "--cikti", "-"])
     harita = (H_nokta, H_tanim, gsd, K.KaroluHarita(H_nokta, H_tanim, temel.karo))
     ag = K.Ag(a.model, a.derlenmis, a.arka)
     takip = Takip(a, ag, harita)
     ekran = Ekran(a)
-    dur, isci_th = threading.Event(), None
+    dur, isci_th, vo_th = threading.Event(), None, None
     kaynak = Kaynak(a)
     def _durdur(*_):
         dur.set()
         kaynak.dur = True
     signal.signal(signal.SIGTERM, _durdur)
-    yayin = Yayin(int(a.goster.split(":")[1]), a.canli_kamera_url, _durdur) if a.goster.startswith("web:") else None
+    yayin = Yayin(int(a.goster.split(":")[1]), a.canli_kamera_url, _durdur,
+                  harita_img=ekran.harita, durum_cb=takip.durum_json) if a.goster.startswith("web:") else None
     pencere = a.goster == "pencere"
     kayit_dir = pathlib.Path(a.kayit) if a.kayit else None
 
     def goster(e, no=None, web_e=None):
-        if yayin:
+        if yayin and not a.canli_kamera_url:
             yayin.koy(e if web_e is None else web_e)
         if pencere:
             cv2.imshow("Sahin demo", e)
@@ -600,6 +854,7 @@ def main(argv=None):
             for fr, t, ad in kaynak.sirali():
                 if dur.is_set():
                     break
+                takip.vo_guncelle(fr, t)
                 s = takip.isle(fr, t, ad)
                 goster(ekran.ciz(fr, takip.durum()), s["kare_no"])
                 log(f"{ad}: {'KABUL' if s['kabul'] else 'yok  '} oy {s['inlier']:4d} {s['yontem']:5s} "
@@ -622,6 +877,20 @@ def main(argv=None):
                         f"{s['sure_ms']:.0f} ms")
             isci_th = threading.Thread(target=isci, daemon=True)
             isci_th.start()
+
+            if a.gorsel_takip == "acik":
+                def vo_isci():
+                    while not dur.is_set():
+                        t0 = time.perf_counter()
+                        gri, t = kaynak.en_son_gri_kucuk()
+                        if gri is not None:
+                            takip.vo_guncelle(gri, t)
+                        kalan = 0.16 - (time.perf_counter() - t0)
+                        if kalan > 0:
+                            time.sleep(kalan)
+                vo_th = threading.Thread(target=vo_isci, daemon=True)
+                vo_th.start()
+
             son_islenen = -1
             son_cizim = 0.0
             ayri_cam = bool(a.canli_kamera_url)
@@ -629,21 +898,22 @@ def main(argv=None):
                 d = takip.durum()
                 yeni_sonuc = d["sayac"]["islenen"] != son_islenen
                 simdi = time.perf_counter()
-                # ayri_cam aciksa: kamera tarayicida dogrudan 30 FPS akar -> kart YALNIZ yeni konumda 1 kez harita cizer (%0 yuk!)
-                if yeni_sonuc or (not ayri_cam and simdi - son_cizim >= 0.5):
+                # ayri_cam aciksa tarayici /durum.json ile 10 Hz cizer (kart %0 cizim yuku);
+                # kart yalniz --kayit-goruntu varsa yeni konum karesinde 1 kez diske yazar.
+                if (not ayri_cam and (yeni_sonuc or simdi - son_cizim >= 0.5)) or (ayri_cam and yeni_sonuc and (pencere or a.kayit_goruntu)):
                     fr, _, _ = kaynak.en_son(yeni_cek=False)
-                    web_e = ekran.ciz_harita(d) if ayri_cam else None
-                    tam_e = ekran.ciz(fr, d) if (not ayri_cam or pencere or (a.kayit_goruntu and yeni_sonuc)) else web_e
-                    goster(tam_e, d["sayac"]["islenen"] if (a.kayit_goruntu and yeni_sonuc) else None, web_e=web_e)
+                    goster(ekran.ciz(fr, d), d["sayac"]["islenen"] if (a.kayit_goruntu and yeni_sonuc) else None)
                     son_cizim = simdi
-                    if yeni_sonuc:
-                        son_islenen = d["sayac"]["islenen"]
+                if yeni_sonuc:
+                    son_islenen = d["sayac"]["islenen"]
                 time.sleep(0.05)
     except KeyboardInterrupt:
         pass
     finally:
         dur.set()
         kaynak.dur = True
+        if vo_th is not None:
+            vo_th.join(timeout=3)
         if isci_th is not None:
             isci_th.join(timeout=15)
         takip.ag = None
