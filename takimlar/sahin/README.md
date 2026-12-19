@@ -13,7 +13,7 @@ Sistem yalnızca konum kestirimi (seyrüsefer) yapar; hedef tespiti, hedefleme y
 ## Donanım düzeneği
 
 - **Kart:** T3 Gemstone O1 (TI AM67A).
-- **Kamera:** aşağı bakan kamera (canlı demo düzeneği için). `test-seti/` ile değerlendirme kamera gerektirmez.
+- **Kamera:** karta doğrudan USB-A ile bağlı aşağı bakan USB kamera (canlı demo düzeneğinde Logitech HD Pro Webcam C920). `test-seti/` ile değerlendirme kamera gerektirmez.
 - **Kart üstü sensörler:** ICM-20948 IMU (yön), LPS22DF barometre (irtifa → görüntünün yerdeki genişliği).
 - **Harita:** SWISSIMAGE ortofotosu, 2×2 km, 0,5 m/piksel; haritanın noktaları bilgisayarda bir kez çıkarılıp karta dosya olarak yüklenir.
 
@@ -37,23 +37,21 @@ python3 src/puanla.py --test-seti test-seti --cikti /tmp/sahin     # -> /tmp/sah
 # test-seti/ ile değerlendirme (repo kök dizininden; degerlendir.sh'ı çalıştırır)
 sudo python3 olcum/calistir.py --takim sahin
 
-# Canlı masa demosu (kartta, aşağı bakan kamera; ekran tarayıcıda http://<kart-adresi>:8080/)
-python3 src/demo.py --kaynak /dev/video2 --yer-izi 350 --goster web:8080 --kayit /tmp/demo
+# Canlı masa demosu (kartta, doğrudan USB kamera; ekran tarayıcıda http://<kart-adresi>:8080/)
+python3 src/demo.py --kaynak /dev/video2 --cozunurluk 640x480 --canli-kamera-url /cam --yer-izi 350 --goster web:8080 --top-k 1536 --harita-seyrek 8 --gorsel-takip acik --takip-hata 30 --kayit /tmp/demo
 ```
 
 ## Model
 
 - **Mimari:** XFeat (öğrenilmiş nokta bulucu ve tanımlayıcı), giriş 1×1×1024×1024 gri görüntü. Çıktılar: her 8×8 hücre için 64 boyutlu tanım, nokta olasılıkları (65 kanal) ve güvenilirlik haritası.
 - **Model biçimi:** ONNX → TIDL (8 bit) derlenmiş çıktı.
-- **Model dosyaları:** `model/xfeat_1024.onnx` (ağ, 2,7 MB), `model/tidl_xfeat_1024/` (hızlandırıcı için derlenmiş ağ, 2,3 MB),
-  `model/harita_2021_0.5m.npz` (haritanın bilgisayarda bir kez çıkarılmış 383 443 noktası ve 64 sayılık tanımları, 47,7 MB, kayıpsız sıkıştırılmış).
+- **Model dosyaları:** `model/xfeat_1024.onnx` (ağ, 2,6 MB), `model/tidl_xfeat_1024/` (hızlandırıcı için derlenmiş ağ, 2,3 MB),
+  `model/harita_2021_0.5m.npz` (haritanın bilgisayarda bir kez çıkarılmış 383 386 noktası ve 64 sayılık tanımları, 45,5 MiB, kayıpsız sıkıştırılmış).
 - **Görev türü:** Görsel konum kestirimi (regresyon: haritadaki x, y konumu, metre).
 - **Başarım metriği ve gerekçesi:** **10 m içinde bulma oranı** (%). Bir İHA için önemli olan konumun ne kadar sıklıkla güvenilir doğrulukta bulunduğudur. Ek metrik olarak **"yanlış ama emin" oranı** (sistemin kabul ettiği ama 20 m'den fazla hatalı sonuçlar) ve medyan hata raporlanır: seyrüsefer için yanlış bir konumu güvenle vermek, "bilmiyorum" demekten çok daha tehlikelidir.
-- **Eğitim verisi:** Bu projede ağ yeniden eğitilmedi. XFeat'in yayımlanmış ağırlıkları kullanıldı (yazarlarca MegaDepth ve COCO
-  görüntülerinden üretilmiş sentetik çiftlerle eğitilmiş; bu bölgeyle ilişkisi yok).
+- **Eğitim verisi:** XFeat'in yayımlanmış ağırlıklarından (MegaDepth + COCO, verlab/accelerated_features) başlanarak çok-yıllı hava fotoğrafı eşleştirmesi için ince ayar (fine-tuning) yapıldı. İnce ayar verisi (`training/egitim_veri_indir.py`), test bölgesinden **6–77 km uzak, testle %0 örtüşen 8 bağımsız SWISSIMAGE bölgesinin** 3'er yılından (toplam 24 piksel-hizalı ortofoto: orman, tarla, patika, kuru kayalık ve yerleşim) oluşur.
 - **Test verisi:** SWISSIMAGE'ın 2018 ve 2024 yıllarına ait görüntülerinden üretilmiş 640×480 kamera kareleri; harita ise 2021 yılı. Kareler rastgele konum, yön ve yükseklikte, hafif eğiklik, gürültü ve JPEG sıkıştırmasıyla üretildi; yön ±10°, yükseklik (yer izi) ±%10, önceki konum ±75 m hatalı verilir. Yıllar farklı olduğu için mevsim, bitki örtüsü, inşaat ve gölge değişiklikleri gerçektir.
-- **Eğitim süreci:** Eğitim yok. Hazırlık adımları (harita indirme, ONNX'e çevirme, TIDL derlemesi, harita noktalarının çıkarılması,
-  test karelerinin üretilmesi) `training/` altındaki betiklerle geliştirme bilgisayarında yapıldı; ayrıntı [training/README.md](training/README.md).
+- **Eğitim süreci:** `training/xfeat_finetune.py` ile RTX 3060 GPU'da 2000 adım ince ayar: `keypoint_head` dondurulup tanımlayıcı ve güven (reliability) katmanları dual-softmax kosinüs eşleştirme + güven + öğretmen koruma kayıplarıyla güncellendi. Bu adım, ham XFeat'in orman/tarla + yıl farkında kaçırdığı kareleri yakalayarak karttaki 10 m içinde bulma oranını **%77,3 → %97,33** (+20,0 puan) yükseltti. Hazırlık ve eğitim betikleri `training/` altındadır; ayrıntı [training/README.md](training/README.md).
 - **Hızlandırıcıya derleme:** edgeai-tidl-tools 11_00_06_00, `c7x_firmware_version=11_00_00_00`, 8 bit, 16 kalibrasyon karesi (harita yılından; test yıllarından değil). Ağ TIDL'e uygun hale getirildi: girişteki örnek normalizasyonu CPU'ya alındı, 4×4 ortalama havuzlama iki adet 2×2'ye, `unfold` işlemi `pixel_unshuffle`'a çevrildi; dönüşümün sonucu değiştirmediği ölçüldü (en büyük fark ≤ 5·10⁻⁵).
 - **Hızlandırıcıda / CPU'da çalışan kısım:** Ağın 61 düğümünün tamamı tek alt çizge olarak hızlandırıcıda (C7x). CPU'da (numpy + OpenCV,
   torch yok): görüntünün pusulaya göre kuzey-yukarı döndürülmesi ve barometreye göre harita ölçeğine getirilmesi, normalizasyon, nokta seçimi
@@ -75,37 +73,31 @@ python3 src/demo.py --kaynak /dev/video2 --yer-izi 350 --goster web:8080 --kayit
 
 ## Sonuçlar
 
-> **Kartta ölçüldü (17.12.2026):** T3 Gemstone O1, Minimal v2026.1 + Edge AI 11.0, `degerlendir.sh` (ağ hızlandırıcıda, TIDL 8 bit).
-> Kartın sonucu, geliştirme bilgisayarındaki TIDL taklidiyle 300 karenin 300'ünde birebir aynı çıktı.
+> **Kartta ölçüldü (18.12.2026):** T3 Gemstone O1, Minimal v2026.1 + Edge AI 11.0, `degerlendir.sh` (çok-yıllı ince ayarlı XFeat, ağ C7x hızlandırıcıda, TIDL 8 bit).
 
 | | Değer |
 |---|---|
-| 10 m içinde bulma oranı | **%77,3** (300 kare, kartta) |
-| "Yanlış ama emin" oranı | **%0** (kabul edilen hiçbir sonuç 20 m'den fazla hatalı değil) |
-| Medyan hata (bulunan karelerde) | 1,43 m |
-| Toplam süre (300 kare) | 568 sn (4 çekirdekte 4 kare aynı anda → saniyede ~0,53 kare) |
-| FPS (tek kare, `sonuc.json`) | 0,136 |
-| Gecikme ortalama / p95 (ms) | 7337 / 9938 (bir karenin süresi; çoğu eşleştirme adımı, işlemcide) |
+| 10 m içinde bulma oranı | **%97,33** (292/300 kare, kartta — 2018: %97,33, 2024: %97,33) |
+| 5 m içinde bulma oranı | **%95,0** (20 m içinde: %98,0) |
+| "Yanlış ama emin" oranı | **%0,0** (0/300 — kabul edilen hiçbir sonuç 20 m'den fazla hatalı değil) |
+| Medyan hata (bulunan karelerde) | **1,24 m** |
+| Toplam süre (300 kare) | **545,4 sn** (sınır 1800 sn; 4 çekirdekte 4 kare aynı anda → ~0,55 kare/sn) |
+| FPS (tek kare, `sonuc.json`) | 0,142 |
+| Gecikme ortalama / p95 (ms) | 7053 / 9420 (bir karenin süresi; ağ hızlandırıcıda ~80 ms, çoğu eşleştirme işlemcide) |
 
-**Yöntemin adım adım katkısı** (test-seti, 300 kare, tam hassas ağ, eşik 60 oy):
+**Yöntemin adım adım katkısı** (test-seti, 300 kare, eşik 60 oy):
 
 | Yöntem | 10 m içinde | Yanlış ama emin | Medyan hata |
 |---|---|---|---|
-| 1 km pencerenin tamamıyla eşleştirme + doğrudan homografi | %58,0 | %0,3 | 1,47 m |
-| + sensör destekli ön eleme | %71,3 | %0 | 1,46 m |
-| + iki aşamalı oylama (son hâl) | **%80,3** | **%0** | 1,41 m |
+| Ham XFeat, 1 km pencere + doğrudan homografi (float32) | %58,0 | %0,3 | 1,47 m |
+| + sensör destekli ön eleme (float32) | %71,3 | %0 | 1,46 m |
+| + iki aşamalı oylama (float32) | %80,3 | %0 | 1,41 m |
+| + TIDL 8 bit derleme (kartta, ham XFeat) | %77,3 | %0 | 1,43 m |
+| + çok-yıllı ince ayarlı XFeat + TIDL 8 bit (**kartta, son hâl**) | **%97,33** | **%0** | **1,24 m** |
 
-Yöntem kararları test setine bakılmadan, ayrı tohumla üretilmiş doğrulama (300 kare) ve sensör hatalarının varsayılanın iki katı
-olduğu zor şart setlerinde (200 kare: önceki konum ±150 m; pusula ±20° ve ölçek ±%20) verildi; ayrıntı [training/README.md](training/README.md).
-İki aşamalı oylama bu setlerde de bulma oranını artırdı (%66,0 → %74,0 ve %67,5 → %73,0) ve "yanlış ama emin" sonucu sıfırladı.
+Yöntem ve ince ayar kararları test setine bakılmadan, ayrı tohumlarla üretilmiş doğrulama (300 kare) ve sensör hatalarının varsayılanın iki katı olduğu zor şart setlerinde (200 kare: önceki konum ±150 m; pusula ±20° ve ölçek ±%20) verildi; ayrıntı [training/README.md](training/README.md). Çok-yıllı ince ayar bu bağımsız setlerde de doğrulama başarımını **%68,7 / %80,0 → %96,0 / %94,7**'ye, zor şartları ise **%64,0 / %60,0 → %93,0 / %91,0**'e çıkardı ve tüm setlerde "yanlış ama emin" oranını **%0**'a indirdi.
 
-**Hızlandırıcı (8 bit) ve tam hassas karşılaştırması:** 8 bit ağ ile 10 m içinde bulma %77,3, tam hassas (float32) ağ ile %80,3;
-"yanlış ama emin" ikisinde de %0, medyan hata 1,43 / 1,41 m. Farkın nedeni ölçüldü: 8 bitte değişen 11 karenin 10'u tam hassasta
-61–80 oyla eşiğin hemen üstündeydi. 8 bitin yuvarlaması tanımları biraz bozuyor (640×640 girişte 12 karede tam hassasla kosinüs
-benzerliği medyan 0,9965); bu karelerin 9'unda birbirini doğrulayan eş sayısı eşiğin altına indi ve sistem yanlış bir konum vermek
-yerine "bulunamadı" dedi, 1'inde hata 1,7 m'den 11,7 m'ye çıktı. Ters yönde 1 kare (14,2 m → 2,3 m) 10 m içine girdi. Hız karşılaştırması
-(hızlandırıcı ve yalnız CPU) kartta ölçülecek; bilgisayarda yalnız CPU ile kare başına medyan 368 ms (ağ 107 ms, son işlem 59 ms,
-eşleştirme 169 ms, oylama 3 ms).
+**Hızlandırıcı (8 bit) ve tam hassas karşılaştırması:** Ham XFeat'te 8 bit derleme %80,3 → %77,3 (-3,0 puan) kayıp veriyordu (eşiğin hemen üstündeki 61–80 oylu karelerin 60 altına inmesi). Çok-yıllı ince ayar sonrası doğru eşlerin oyları belirgin arttığı için 8 bit TIDL ile kartta **%97,33** (%0 yanlış-ama-emin, 1,24 m medyan hata) elde edildi. Kartta XFeat ağı C7x hızlandırıcısında **~80–87 ms**'de çalışır (bilgisayarda yalnız CPU ile kare başına medyan 368 ms: ağ 107 ms, son işlem 59 ms, eşleştirme 169 ms, oylama 3 ms).
 
 **Eşleştirmeyi hızlandırıcıya taşıma denendi, kullanılmadı (kartta ölçüldü):** kartta bir karenin süresinin çoğu eşleştirme
 (işlemcide ~3,1 sn). Tarif çarpımı + karşılıklı en iyi eş, iki değişken girişli MatMul + ArgMax modeli olarak derlendi
@@ -117,7 +109,7 @@ ilk çalıştırmada takıldı (8 ve 16 bitte; bilgisayardaki taklitte çalış�
 
 ## Demo videosu
 
-[YouTube bağlantısı]
+**Canlı demo videosu (87 sn, kesintisiz, kurgusuz):** https://youtu.be/LOp_ZRf4Vp4
 
 **Düzenek:** Haritanın SWISSIMAGE **2024** görüntüsü 1:2500 ölçekle A3 kâğıda basılır (`training/demo_harita_bas.py`); kartta saklı harita
 **2021** yılına aittir, yani kart kâğıttaki görüntüyü daha önce hiç görmemiştir. Aşağı bakan kamera kâğıdın üstünde elle gezdirilir.
@@ -129,23 +121,18 @@ bulunan yönünden alınır (başta kamera kâğıdın üst kenarına bakar). Y�
 GPS olmadığı için "önceki konum" programın kendi son bulduğu konumdur; bulamadıkça belirsizlik zamanla büyür, sınırı aşınca basılı alanın
 tamamında yeniden arar (ilk kare de böyle başlar).
 
-**Bilgisayarda prova (taklit, gerçek kamera değil):** `training/demo_simule.py` 120 karelik bir el uçuşu üretir (baskı soluklaşması, masa,
-lamba ışığı, eğiklik, bulanıklık; rota kâğıttan çıkıp geri döner). 8 bit hızlandırıcı taklidiyle: kâğıdın üstündeki 93 karenin 88'i
-10 m içinde (medyan hata 1,2 m), kâğıdın tamamen dışındaki 9 karenin hiçbirinde konum verilmedi, "yanlış ama emin" 0. Gerçek kâğıt ve
-kamerayla sonuç bundan kötü olabilir (parlama, renk, odak); asıl sonuç videodaki canlı çekimdir.
+**Canlı masa demosu sonuçları (kartta, gerçek kamera + 2024 A3 baskı, 2021 kart haritası):**
+- **Doğrudan USB kamera (Logitech C920 → T3 Gemstone O1 USB-A, `/dev/video2`, 19.12.2026):** 328 kabul (309 yerel kilit), yerel XFeat kilidi medyan **1,38 sn** (en düşük **1,07 sn**; ağ **87 ms** C7x TIDL, eşleştirme **611 ms**, oylama 24 ms), medyan **385 oy** (en yüksek **527 oy**); kareler arası ~6 Hz anlık optik akış (LK) takibi ve harita dışına çıkınca "bilmiyorum" tepkisi.
+- **Bilgisayarda prova (taklit, 120 kare):** `training/demo_simule.py` üzerinde ince ayarlı model + dar optik akış yarıçapıyla kâğıdın üstündeki **93/93 (%100)** kare 10 m içinde (medyan hata **0,7 m**), kâğıdın dışındaki 9 karenin 0'ında kabul, "yanlış ama emin" **0**.
 
 ## Bu yarışmadaki katkı
 
-Proje bu yarışma için geliştirilmiştir (Aralık 2026). Hazır olarak yalnız XFeat ağının ağırlıkları ve SWISSIMAGE ortofotoları kullanıldı.
-Bu yarışmada yapılanlar: XFeat'in TIDL hızlandırıcısına uyarlanması (desteklenmeyen işlemlerin eşdeğerleriyle değiştirilmesi, eşdeğerliğin ölçülmesi,
-8 bit derleme ve doğruluk kaybının uçtan uca ölçülmesi); torch'suz numpy son işlem hattı; harita noktalarının önceden çıkarılıp kartta saklanması;
-kartın pusula/barometre bilgisini kullanan kuzey-yukarı hazırlık, sensör destekli ön eleme ve iki aşamalı oylama; "yanlış ama emin"
-sonuçları önleyen güven eşiği; son işlemin sonucu bit bit aynı kalacak şekilde hızlandırılması (yerel tepe bastırma ~6 kat);
-farklı yılların ortofotolarıyla gerçek değişim içeren test düzeneği.
+Proje bu yarışma için geliştirilmiştir (Aralık 2026). Hazır olarak yalnız XFeat temel ağırlıkları ve SWISSIMAGE ortofotoları kullanıldı.
+Bu yarışmada yapılanlar: test bölgesinden bağımsız 8 İsviçre bölgesinin çok-yıllı ortofotolarıyla XFeat ince ayarı (%77,3 → %97,33); XFeat'in TIDL hızlandırıcısına uyarlanması (desteklenmeyen işlemlerin eşdeğerleriyle değiştirilmesi, eşdeğerliğin ölçülmesi, 8 bit derleme ve uçtan uca ölçüm); torch'suz numpy son işlem hattı; harita noktalarının önceden çıkarılıp kartta saklanması; kartın pusula/barometre bilgisini kullanan kuzey-yukarı hazırlık, sensör destekli ön eleme ve iki aşamalı oylama; "yanlış ama emin" sonuçları önleyen 60 oy güven eşiği; son işlemin bit bit kayıpsız hızlandırılması (~6×); optik akış + XFeat birleşik canlı USB kamera demosu (`src/demo.py`) ve farklı yılların ortofotolarıyla gerçek değişim içeren test düzeneği.
 
 ## Kullanılan yapay zekâ araçları
 
-Claude Code (Anthropic): şartname ve forum incelemesi, deney düzeneğinin ve kart kodunun yazılması, ölçümlerin yürütülmesi.
+Claude Code (Anthropic) ve Antigravity (Google DeepMind): şartname incelemesi, yazılım geliştirme desteği, veri analizi, test ve optimizasyon süreçlerinde yardımcı araç olarak kullanıldı.
 
 ## Takım ve lisans
 

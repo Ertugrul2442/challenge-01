@@ -198,8 +198,12 @@ class Kaynak:
         elif k.isdigit() or k.startswith("/dev/video"):
             self.cap = cv2.VideoCapture(int(k) if k.isdigit() else k, cv2.CAP_V4L2)
             gx, gy = (int(v) for v in a.cozunurluk.lower().split("x"))
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, gx)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, gy)
+            self.cap.set(cv2.CAP_PROP_FPS, 15)
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            self.v4l2 = True
             self.canli = True
         elif k.split("://")[0] in ("http", "https"):
             self.canli = True
@@ -247,8 +251,22 @@ class Kaynak:
 
     def _oku(self):
         no = 0
+        v4l2 = getattr(self, "v4l2", False)
+        son_coz = 0.0
         while not self.dur:
-            ok, fr = self.cap.read()
+            if v4l2:
+                # V4L2 kamerada tamponu surekli bosalt (sifir gecikme), ama CPU'yu bogmamak icin en cok ~14 Hz decode et
+                ok = self.cap.grab()
+                if ok:
+                    simdi = time.monotonic()
+                    if simdi - son_coz < 0.070:
+                        continue
+                    ok, fr = self.cap.retrieve()
+                    son_coz = simdi
+                else:
+                    fr = None
+            else:
+                ok, fr = self.cap.read()
             if not ok and self.taklit_fps:
                 self.bitti = True                                  # taklit video bitti
                 return
@@ -486,6 +504,10 @@ class Takip:
             self.genis_deneme += 1
         elif vo_var:
             b.on_eleme, b.onceki_hata = "acik", belirsizlik
+            # Optik akis aktifken yon/olcek/egiklik payi dar (R ~165 m -> ~65 m, ~5x az harita noktasi).
+            # Bir karede tutmazsa vo_konum[5]=False olur ve sonraki kare normal genis yaricapla arar.
+            b.yon_hata, b.olcek_hata, b.egiklik_payi, b.guvenlik_payi = 4.0, 0.05, 10.0, 10.0
+            b.grup = 96
             o = (vk[0], vk[1])
             yon_t, iz_t = vk[2], vk[3]
             self.genis_deneme = 0
@@ -551,6 +573,10 @@ class Takip:
             self.yazici.writerow(satir)
             self.f.flush()
         return satir
+
+    def iz_temizle(self):
+        with self.kilit:
+            self.iz.clear()
 
     def durum(self):
         with self.kilit:
@@ -688,7 +714,7 @@ class Ekran:
 class Yayin:
     """Tarayicidan izlenen akis (MJPEG veya canli HTML5 Canvas + JSON): http://<kart>:PORT/ ."""
 
-    def __init__(self, port, canli_kamera_url=None, dur_cb=None, harita_img=None, durum_cb=None, cam_cb=None):
+    def __init__(self, port, canli_kamera_url=None, dur_cb=None, harita_img=None, durum_cb=None, cam_cb=None, temizle_cb=None):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         yayin = self
         self.jpg, self.kilit, self.yeni = None, threading.Lock(), threading.Condition()
@@ -696,6 +722,7 @@ class Yayin:
         self.dur_cb = dur_cb
         self.durum_cb = durum_cb
         self.cam_cb = cam_cb
+        self.temizle_cb = temizle_cb
         self.harita_jpg = None
         if harita_img is not None:
             _, hb = cv2.imencode(".jpg", harita_img, [cv2.IMWRITE_JPEG_QUALITY, 88])
@@ -724,6 +751,13 @@ class Yayin:
                     self.send_header("Content-Length", str(len(yayin.harita_jpg)))
                     self.end_headers()
                     self.wfile.write(yayin.harita_jpg)
+                elif self.path.startswith("/temizle"):
+                    if yayin.temizle_cb:
+                        yayin.temizle_cb()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"ok\n")
                 elif self.path.startswith("/dur"):
                     if yayin.dur_cb:
                         yayin.dur_cb()
@@ -787,7 +821,10 @@ class Yayin:
                             ".alt{font-size:13px;color:#bbb;margin-top:6px}"
                             ".durum{margin-top:8px;padding:10px 12px;background:#262626;border-radius:6px;line-height:1.5}"
                             ".bas{font-size:19px;font-weight:700}.det{font-size:14px;color:#ddd}</style></head><body>"
-                            "<h2>SAHIN | GNSS'siz gorsel konum | T3 Gemstone O1 kartinda canli</h2>"
+                            "<h2>SAHIN | GNSS'siz gorsel konum | T3 Gemstone O1 kartinda canli "
+                            "<button onclick=\"fetch('/temizle')\" style='float:right;background:#333;color:#eee;"
+                            "border:1px solid #666;border-radius:4px;padding:4px 10px;cursor:pointer;font-size:13px'>"
+                            "Izi Temizle</button></h2>"
                             "<div class='row'>"
                             f"<div class='cam'><img src='{yayin.canli_kamera_url}'><div class='cerceve'></div>"
                             "<div class='alt'>canli kamera (sari cerceve = kullanilan 4:3 bolge)</div></div>"
@@ -882,7 +919,8 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, _durdur)
     yayin = Yayin(int(a.goster.split(":")[1]), a.canli_kamera_url, _durdur,
                   harita_img=ekran.harita, durum_cb=takip.durum_json,
-                  cam_cb=lambda: kaynak.en_son(yeni_cek=False)[0]) if a.goster.startswith("web:") else None
+                  cam_cb=lambda: kaynak.en_son(yeni_cek=False)[0],
+                  temizle_cb=takip.iz_temizle) if a.goster.startswith("web:") else None
     pencere = a.goster == "pencere"
     kayit_dir = pathlib.Path(a.kayit) if a.kayit else None
 
