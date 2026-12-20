@@ -22,7 +22,7 @@ Adimlar (kare basina):
   5. Oylama   : MAGSAC++ homografi; birbirini dogrulayan es sayisi (inlier) = guven.
   6. Karar    : inlier >= --min-inlier ve olcek makulse KABUL, degilse "bilmiyorum".
 """
-import argparse, csv, json, math, os, pathlib, sys, time
+import argparse, csv, ctypes, json, math, os, pathlib, sys, time
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 import cv2
@@ -58,13 +58,17 @@ def secenekler(argv=None):
     an.add_argument("--olcek-hata", type=float, default=0.10, help="barometre/yer izi en buyuk bagil hatasi")
     an.add_argument("--egiklik-payi", type=float, default=30.0, help="kamera egikligi icin ek pay (m)")
     an.add_argument("--guvenlik-payi", type=float, default=25.0, help="modellenmeyen hatalar icin ek pay (m)")
-    an.add_argument("--karo", type=int, default=128, help="on elemede harita karosu kenari (piksel)")
-    an.add_argument("--grup", type=int, default=128, help="on elemede kare noktasi grubu kenari (piksel)")
+    an.add_argument("--karo", type=int, default=None,
+                    help="on elemede harita karosu kenari (piksel); verilmezse C++ cekirdekle 32, numpy yedegiyle 128")
+    an.add_argument("--grup", type=int, default=None,
+                    help="on elemede kare noktasi grubu kenari (piksel); verilmezse C++ cekirdekle 64, numpy yedegiyle 128")
     an.add_argument("--esik-px", type=float, default=4.0)
     an.add_argument("--oylama", choices=["iki", "magsac"], default="iki",
                     help="iki: once benzerlik (2 noktali ornek), sonra onun oylarindan homografi; magsac: dogrudan homografi")
     an.add_argument("--benzerlik-esik-px", type=float, default=32.0,
                     help="iki asamali oylamada ilk asamanin esigi (kamera egikliginin kenarda yaptigi 25-40 px sapmayi kapsar)")
+    an.add_argument("--duzeltme-ceza", type=float, default=1.0,
+                    help="oylamadan sonra merkezi butun oylardan yeniden hesaplarken egiklik ve kesmeye verilen ceza; 0 = duzeltme kapali")
     an.add_argument("--min-inlier", type=int, default=60, help="kabul icin gereken en az oy")
     an.add_argument("--top-k", type=int, default=4096)
     an.add_argument("--sure-siniri", type=float, default=1650.0,
@@ -73,7 +77,13 @@ def secenekler(argv=None):
     an.add_argument("--surec", type=int, default=1,
                     help="kareleri paylasan surec sayisi. Kareler birbirinden bagimsiz (onceki konum ipucudan gelir), "
                          "bu yuzden sonuc surec sayisindan etkilenmez; harita bir kez yuklenir, surecler ortak kullanir")
-    return an.parse_args(argv)
+    a = an.parse_args(argv)
+    # Kartta olculdu (20.12, kare basina eslestirme): karo/grup 128/128 1575 ms, 64/64 1350 ms, 32/64 1254 ms.
+    # numpy yedeginde kucuk karo Python dongusunu uzatir -> orada 128/128 kalir.
+    hizli = xfeat_np.HIZLI is not None
+    a.karo = a.karo or (32 if hizli else 128)
+    a.grup = a.grup or (64 if hizli else 128)
+    return a
 
 
 def log(*a):
@@ -125,9 +135,21 @@ def sorgu_hazirla(img, yaw, yer_izi, gsd, S):
 
 
 def mnn_genis(dq, dh, parca=16384):
-    """Karsilikli en iyi es, penceredeki BUTUN harita noktalariyla. (Gelistirme surumundeki deney/konum_np.py ile
-    ayni hesap ve ayni parca boyu -> ayni sonuc.)"""
+    """Karsilikli en iyi es, penceredeki BUTUN harita noktalariyla. C++/NEON int8 hazirsa onu kullanir."""
     nq = len(dq)
+    if nq == 0 or len(dh) == 0:
+        return np.zeros((0, 2), np.int64)
+    if xfeat_np.HIZLI is not None:
+        dq8 = xfeat_np.nicemle_i8(dq) if dq.dtype != np.int8 else np.ascontiguousarray(dq)
+        dh8 = xfeat_np.nicemle_i8(dh) if dh.dtype != np.int8 else np.ascontiguousarray(dh)
+        out = np.empty((nq, 2), dtype=np.int32)
+        i8p = ctypes.POINTER(ctypes.c_int8)
+        n = xfeat_np.HIZLI.sahin_mnn_genis_i8(
+            dq8.ctypes.data_as(i8p), nq,
+            dh8.ctypes.data_as(i8p), len(dh8),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        return out[:n].astype(np.int64)
     en_iyi = np.full(nq, -np.inf, np.float32)
     arg_q = np.zeros(nq, np.int64)
     for s in range(0, len(dh), parca):
@@ -155,6 +177,8 @@ class KaroluHarita:
         sira = np.argsort(anahtar, kind="stable")
         self.nokta, self.tanim = nokta[sira], np.ascontiguousarray(tanim[sira])
         self.bas = np.searchsorted(anahtar[sira], np.arange(self.ntx * self.nty + 1))
+        self.bas_i32 = np.ascontiguousarray(self.bas, dtype=np.int32)
+        self.tanim_i8 = xfeat_np.nicemle_i8(self.tanim) if xfeat_np.HIZLI is not None else None
 
 
 def mnn_yerel(kp, dq, kh, o_px, S, R_px, QB):
@@ -167,6 +191,22 @@ def mnn_yerel(kp, dq, kh, o_px, S, R_px, QB):
     G, nq = kh.G, len(kp)
     if nq == 0:
         return np.zeros((0, 2), np.int64)
+    if xfeat_np.HIZLI is not None and kh.tanim_i8 is not None:
+        kp_f = np.ascontiguousarray(kp, dtype=np.float32)
+        dq8 = xfeat_np.nicemle_i8(dq)
+        out = np.empty((nq, 2), dtype=np.int32)
+        i8p = ctypes.POINTER(ctypes.c_int8)
+        i32p = ctypes.POINTER(ctypes.c_int32)
+        n = xfeat_np.HIZLI.sahin_mnn_yerel_i8(
+            kp_f.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            dq8.ctypes.data_as(i8p), nq,
+            kh.tanim_i8.ctypes.data_as(i8p), len(kh.nokta),
+            kh.bas_i32.ctypes.data_as(i32p),
+            int(G), int(kh.ntx), int(kh.nty),
+            float(o_px[0]), float(o_px[1]), float(S), float(R_px), int(QB),
+            out.ctypes.data_as(i32p),
+        )
+        return out[:n].astype(np.int64)
     bek = kp.astype(np.float64) + (o_px - S / 2)
     anahtar = (bek[:, 1] // QB).astype(np.int64) * 100000 + (bek[:, 0] // QB).astype(np.int64)
     sira = np.argsort(anahtar, kind="stable")
@@ -211,6 +251,45 @@ def yaricap_m(a, yer_izi_tahmin):
     return a.onceki_hata + kayma * yarim_kosegen + a.egiklik_payi + a.guvenlik_payi
 
 
+def merkez_duzelt(p_s, p_h, H, S, ceza, tur=8, esik=4.0):
+    """Oylamanin buldugu H'yi, yakinindaki butun eslerle agirlikli en kucuk karelerle iyilestir.
+    Neden: oylar karenin bir kosesinde toplaninca serbest homografi oradaki kucuk hatayi egiklik sanip kare merkezine
+    uzatiyor (cok oylu ama 10-30 m kayik sonuclar). Kamera asagi baktigi icin egiklik ve kesme kucuktur -> bu 4 terime
+    ceza verilir: oylar kareye yayilmissa veri baskin cikar, bir kosedeyse donusum benzerlige yaklasir.
+    Ceza 500 dogrulama/zor karede secildi (0,3-3 arasi benzer): en buyuk hata 32,5 -> 10,4 m, ortalama 1,68 -> 1,39 m."""
+    p_s, p_h = p_s.astype(np.float64), p_h.astype(np.float64)
+    uzak = lambda M, s, h: np.linalg.norm(cv2.perspectiveTransform(s[:, None], M)[:, 0] - h, axis=1)
+    yakin = uzak(H, p_s, p_h) < 3 * esik
+    if yakin.sum() < 8:
+        return H
+    s, h = p_s[yakin], p_h[yakin]
+    o, b = h.mean(0), 400.0                                     # sayisal denge icin merkezle ve olcekle
+    T1 = np.array([[1 / b, 0, -S / 2 / b], [0, 1 / b, -S / 2 / b], [0, 0, 1]])
+    T2 = np.array([[1 / b, 0, -o[0] / b], [0, 1 / b, -o[1] / b], [0, 0, 1]])
+    X, Y = ((s - S / 2) / b).T
+    U, V = ((h - o) / b).T
+    P = T2 @ H @ np.linalg.inv(T1)
+    P /= P[2, 2]
+    w, bir, sifir = np.ones(len(s)), np.ones(len(s)), np.zeros(len(s))
+    L = np.diag([1e-9, 1e-9, ceza, ceza, 1e-9, 1e-9, ceza, ceza])
+    T2i, M = np.linalg.inv(T2), H
+    for _ in range(tur):
+        # A = [[a, -b], [b, a]] (benzerlik) + [[c, d], [d, -c]] (kesme); g = egiklik. Payda bir onceki turdan alinir.
+        pay = 1 + P[2, 0] * X + P[2, 1] * Y
+        Z = np.concatenate([np.stack([X, -Y, X, Y, bir, sifir, -U * X, -U * Y], 1) / pay[:, None],
+                            np.stack([Y, X, -Y, X, sifir, bir, -V * X, -V * Y], 1) / pay[:, None]])
+        q = np.concatenate([U / pay, V / pay])
+        ZW = Z * np.concatenate([w, w])[:, None]
+        c = np.linalg.solve(ZW.T @ Z + L, ZW.T @ q)
+        P = np.array([[c[0] + c[2], -c[1] + c[3], c[4]], [c[1] + c[3], c[0] - c[2], c[5]], [c[6], c[7], 1.0]])
+        M = T2i @ P @ T1
+        w = np.clip(1 - (uzak(M, s, h) / (2 * esik)) ** 2, 0, None) ** 2      # uzak es yumusakca agirliksizlasir
+        if w.sum() < 8 or not np.isfinite(M).all():
+            log("UYARI: merkez duzeltmesi dagildi -> oylamanin homografisi kullaniliyor")
+            return H
+    return M
+
+
 def oylama(kp, H_nokta_ic, es, Aff3, a):
     """Eslerden homografi (MAGSAC++, istege bagli once benzerlik).
     -> (inlier, olcek, merkez_px, Htop) ya da (0, 0, None, None). Htop: kare pikseli -> harita pikseli (demo yonu buradan okur)."""
@@ -236,6 +315,9 @@ def oylama(kp, H_nokta_ic, es, Aff3, a):
         H, inl = cv2.findHomography(p_s, p_h, cv2.USAC_MAGSAC, a.esik_px, maxIters=5000, confidence=0.999)
         if H is None:
             return 0, 0.0, None, None
+    oy = int(inl.sum())                                        # guven = oylamanin kendi oyu (duzeltme kabulu degistirmez)
+    if a.duzeltme_ceza > 0 and oy >= a.min_inlier:
+        H = merkez_duzelt(p_s, p_h, H, a.tuval, a.duzeltme_ceza, esik=a.esik_px)
     Htop = H @ Aff3
     kose = np.float32([[[0, 0]], [[IMG_W, 0]], [[IMG_W, IMG_H]], [[0, IMG_H]]])
     bulunan = cv2.perspectiveTransform(kose, Htop)
@@ -243,7 +325,7 @@ def oylama(kp, H_nokta_ic, es, Aff3, a):
     oran = cv2.contourArea(bulunan) / max(cv2.contourArea(beklenen), 1e-6)
     olcek = math.sqrt(oran) if (cv2.isContourConvex(bulunan.astype(np.float32)) and oran > 0) else 0.0
     m = Htop @ [IMG_W / 2, IMG_H / 2, 1]
-    return int(inl.sum()), olcek, (m[:2] / m[2]).tolist(), Htop
+    return oy, olcek, (m[:2] / m[2]).tolist(), Htop
 
 
 def kabul_mu(inlier, olcek, merkez, a):
@@ -266,15 +348,12 @@ def konum_bul(ag, img, ipucu, harita, a):
     t3 = time.perf_counter()
     o = np.array([float(ipucu["onceki_x_m"]), float(ipucu["onceki_y_m"])]) / gsd
     yp = a.pencere / 2 / gsd
-    ic = np.nonzero((H_nokta[:, 0] >= o[0] - yp) & (H_nokta[:, 0] < o[0] + yp) &
-                    (H_nokta[:, 1] >= o[1] - yp) & (H_nokta[:, 1] < o[1] + yp))[0]
-    Hn, Ht = H_nokta[ic], H_tanim[ic]
-    s = dict(n_sorgu=len(kp), n_harita=len(ic), yontem="", n_esle=0, inlier=0, olcek=0.0, merkez_px=None, donusum=None,
+    s = dict(n_sorgu=len(kp), n_harita=0, yontem="", n_esle=0, inlier=0, olcek=0.0, merkez_px=None, donusum=None,
              yaricap_m=None, hazirlik_ms=(t1 - t0) * 1e3, ag_ms=(t2 - t1) * 1e3, son_islem_ms=(t3 - t2) * 1e3)
     esle_s = oy_s = 0.0
     denemeler = (["yerel", "genis"] if a.yedek == "acik" else ["yerel"]) if a.on_eleme == "acik" else ["genis"]
     for yontem in denemeler:
-        if not len(kp) or not len(ic):
+        if not len(kp):
             break
         u0 = time.perf_counter()
         if yontem == "yerel":
@@ -282,6 +361,12 @@ def konum_bul(ag, img, ipucu, harita, a):
             s["yaricap_m"] = R_m
             es, noktalar = mnn_yerel(kp, d, kh, o, S, R_m / gsd, a.grup), kh.nokta
         else:
+            ic = np.nonzero((H_nokta[:, 0] >= o[0] - yp) & (H_nokta[:, 0] < o[0] + yp) &
+                            (H_nokta[:, 1] >= o[1] - yp) & (H_nokta[:, 1] < o[1] + yp))[0]
+            s["n_harita"] = len(ic)
+            if not len(ic):
+                break
+            Hn, Ht = H_nokta[ic], H_tanim[ic]
             es, noktalar = mnn_genis(d, Ht), Hn
         u1 = time.perf_counter()
         inlier, olcek, merkez, Hbul = oylama(kp, noktalar, es, Aff3, a)
@@ -420,6 +505,8 @@ def main(argv=None):
     kh = KaroluHarita(H_nokta, H_tanim, a.karo) if a.on_eleme == "acik" else None
     log(f"harita: {len(H_nokta)} nokta @ {gsd} m/piksel | {len(ipuclari)} kare | on eleme {a.on_eleme}, yedek {a.yedek}, "
         f"kabul >= {a.min_inlier} oy | oylama {a.oylama}" + (f" ({a.benzerlik_esik_px:g} px)" if a.oylama == "iki" else ""))
+    cekirdek = "C++ int8 (src/_hizli.so)" if xfeat_np.HIZLI is not None else "numpy yedegi (YAVAS; once: bash kurulum.sh)"
+    log(f"son islem + eslestirme: {cekirdek} | karo {a.karo}, grup {a.grup}")
     global _ORT
     _ORT = dict(a=a, ipuclari=ipuclari, harita=(H_nokta, H_tanim, gsd, kh), basla=basla, ag=None)
     if a.surec > 1:
@@ -446,7 +533,7 @@ def main(argv=None):
         _ag_kapat(_ORT.pop("ag"))
     if islenmeyen:
         log(f"UYARI: sure siniri ({a.sure_siniri:.0f} sn) asildi -> {islenmeyen} kare ISLENMEDI, bulunamadi sayilacak")
-    calisma = dict(hizlandirici=ag_bilgi[0], saglayicilar=ag_bilgi[1], mevcut_saglayicilar=ag_bilgi[2], surec=a.surec,
+    calisma = dict(cekirdek=cekirdek, hizlandirici=ag_bilgi[0], saglayicilar=ag_bilgi[1], mevcut_saglayicilar=ag_bilgi[2], surec=a.surec,
                    hazirlik_sn=hazir_sn, toplam_sn=time.perf_counter() - basla, islenmeyen=islenmeyen,
                    okunamayan=okunamayan, secenekler=vars(a))
     (cikti / "calisma.json").write_text(json.dumps(calisma, indent=1, ensure_ascii=False))

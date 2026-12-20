@@ -35,6 +35,7 @@ python sinav_uret.py --kamera 2024 --tohum 4 --n 100 --yon-hata 20 --olcek-hata 
 | `s5_teshis.py` | Ön elemede çıkan "yanlış ama emin" karelerin teşhisi: doğru modelin oyu ön elemede de var mı, oylama daha çok denemeyle buluyor mu |
 | `s5_oylama_deney.py` + `s5_oylama_ozet.py` | Oylama yöntemlerini (doğrudan homografi 5000/50000 deneme, iki aşamalı 16/32 px) aynı eşlerde karşılaştırır |
 | `s5_karsilastir.py` | `src/konum.py` koşularını karşılaştırır (özet, kare kare fark, yedeksiz hesap) |
+| `merkez_esler.py` + `merkez_deney.py` | Oylamadan sonraki merkez hesabı seçeneklerini (homografi, afin, cezalı en küçük kareler) 500 doğrulama/zor karede karşılaştırır; `src/konum.py` içindeki ceza = 1 burada seçildi |
 | `s5_xfeat_hiz.py` (+ `xfeat_np_eski.py`) | Hızlandırılmış son işlemin eski sürümle **bit bit aynı** sonuç verdiğini (`np.array_equal`) ve hızını ölçer |
 
 ## 16 bit çıkış denemesi (8 bit kaybı için)

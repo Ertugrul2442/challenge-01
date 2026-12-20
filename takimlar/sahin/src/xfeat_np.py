@@ -8,13 +8,69 @@ Bu dosya bunlardan nokta listesi + nokta basina 64 sayilik tanim cikarir. Ozgun 
 (harici/accelerated_features/modules/xfeat.py, detectAndCompute) ayni matematik; esdegerlik
 deney/xfeat_np_dogrula.py ile olculur.
 """
+import ctypes
+import pathlib
+import sys
 import cv2
 import numpy as np
 
 A_KUBIK = -0.75  # PyTorch bicubic katsayisi
 
 
-def on_isle(gri, maske=None):
+def _hizli_yukle():
+    """Derlenmis C++/NEON kutuphanesini (src/_hizli.so) yukle; yoksa ya da mimari uymazsa None doner."""
+    yol = pathlib.Path(__file__).resolve().parent / "_hizli.so"
+    if not yol.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(yol))
+    except OSError as e:
+        print(f"UYARI: {yol.name} yuklenemedi ({e}); numpy yedegi kullanilacak", file=sys.stderr, flush=True)
+        return None
+    f32p = ctypes.POINTER(ctypes.c_float)
+    u8p = ctypes.POINTER(ctypes.c_uint8)
+    i8p = ctypes.POINTER(ctypes.c_int8)
+    i32p = ctypes.POINTER(ctypes.c_int32)
+    lib.sahin_on_isle.argtypes = [u8p, u8p, ctypes.c_int, f32p]
+    lib.sahin_on_isle.restype = None
+    lib.sahin_xfeat_son_islem.argtypes = [
+        f32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, f32p, f32p, f32p
+    ]
+    lib.sahin_xfeat_son_islem.restype = ctypes.c_int
+    lib.sahin_nicemle_i8.argtypes = [f32p, ctypes.c_int, ctypes.c_float, i8p]
+    lib.sahin_nicemle_i8.restype = None
+    lib.sahin_mnn_yerel_i8.argtypes = [
+        f32p, i8p, ctypes.c_int, i8p, ctypes.c_int, i32p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
+        i32p,
+    ]
+    lib.sahin_mnn_yerel_i8.restype = ctypes.c_int
+    lib.sahin_mnn_genis_i8.argtypes = [i8p, ctypes.c_int, i8p, ctypes.c_int, i32p]
+    lib.sahin_mnn_genis_i8.restype = ctypes.c_int
+    return lib
+
+
+HIZLI = _hizli_yukle()
+INT8_OLCEK = 176.0     # _hizli.cpp'deki 16 bit toplam bunu varsayar: 176'dan BUYUK yapma (tasma)
+
+
+def nicemle_i8(v, olcek=INT8_OLCEK):
+    """(N, 64) float32 birim tanimlari sabit olcekle int8'e cevir (p100<=0.59, olcek 176 -> %0 kirpma)."""
+    vc = np.ascontiguousarray(v, dtype=np.float32)
+    out = np.empty(vc.shape, dtype=np.int8)
+    if HIZLI is not None:
+        HIZLI.sahin_nicemle_i8(
+            vc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            vc.shape[0], float(olcek),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+        )
+    else:
+        np.clip(np.rint(vc * olcek), -127, 127, out=out, casting="unsafe")
+    return out
+
+
+def _on_isle_np(gri, maske=None):
     """Agdan cikarilan InstanceNorm: ortalamayi cikar, standart sapmaya bol. Maske varsa yalniz
     gecerli pikseller sayilir, gecersizler 0 (= ortalama) yapilir. Cikti (1,1,H,W) float32."""
     x = gri.astype(np.float32)
@@ -23,6 +79,24 @@ def on_isle(gri, maske=None):
     if maske is not None:
         y[maske == 0] = 0.0
     return y[None, None].astype(np.float32)
+
+
+def on_isle(gri, maske=None):
+    if HIZLI is not None and gri.dtype == np.uint8:
+        g = np.ascontiguousarray(gri)
+        out = np.empty((1, 1, g.shape[0], g.shape[1]), dtype=np.float32)
+        if maske is None:
+            mp = ctypes.POINTER(ctypes.c_uint8)()
+        else:
+            m = np.ascontiguousarray(maske, dtype=np.uint8)
+            mp = m.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        HIZLI.sahin_on_isle(
+            g.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            mp, g.size,
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        return out
+    return _on_isle_np(gri, maske)
 
 
 def nokta_haritasi(logit):
@@ -110,7 +184,7 @@ def _birim(v, eksen):
     return v / np.maximum(np.linalg.norm(v, axis=eksen, keepdims=True), 1e-12)
 
 
-def nokta_ve_tanim(tanimlar, nokta_logit, guven, top_k=4096, esik=0.05):
+def _nokta_ve_tanim_np(tanimlar, nokta_logit, guven, top_k=4096, esik=0.05):
     """Agin 3 ham ciktisi -> (noktalar (N,2) float32 x,y; tanimlar (N,64) float32 birim; puanlar (N,))."""
     M = _birim(tanimlar[0].astype(np.float32), 0)          # her hucrenin parmak izi birim uzunlukta
     hm = nokta_haritasi(nokta_logit)
@@ -125,3 +199,28 @@ def nokta_ve_tanim(tanimlar, nokta_logit, guven, top_k=4096, esik=0.05):
     d = _birim(ornekle(M, pos, H, W, "bicubic"), 1)
     gec = puan > 0
     return pos[gec].astype(np.float32), d[gec].astype(np.float32), puan[gec].astype(np.float32)
+
+
+def nokta_ve_tanim(tanimlar, nokta_logit, guven, top_k=4096, esik=0.05):
+    """Agin 3 ham ciktisi -> (noktalar (N,2) float32 x,y; tanimlar (N,64) float32 birim; puanlar (N,)).
+    C++/NEON kutuphanesi yukluyse onu kullanir; yoksa numpy yedegine duser."""
+    if HIZLI is None:
+        return _nokta_ve_tanim_np(tanimlar, nokta_logit, guven, top_k=top_k, esik=esik)
+    t = np.ascontiguousarray(tanimlar[0], dtype=np.float32)
+    l = np.ascontiguousarray(nokta_logit[0], dtype=np.float32)
+    g = np.ascontiguousarray(guven[0, 0], dtype=np.float32)
+    _, hf, wf = t.shape
+    out_kp = np.empty((top_k, 2), dtype=np.float32)
+    out_desc = np.empty((top_k, 64), dtype=np.float32)
+    out_puan = np.empty((top_k,), dtype=np.float32)
+    f32p = ctypes.POINTER(ctypes.c_float)
+    n = HIZLI.sahin_xfeat_son_islem(
+        t.ctypes.data_as(f32p),
+        l.ctypes.data_as(f32p),
+        g.ctypes.data_as(f32p),
+        hf, wf, int(top_k), float(esik),
+        out_kp.ctypes.data_as(f32p),
+        out_desc.ctypes.data_as(f32p),
+        out_puan.ctypes.data_as(f32p),
+    )
+    return out_kp[:n], out_desc[:n], out_puan[:n]

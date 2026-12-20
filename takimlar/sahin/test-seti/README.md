@@ -7,7 +7,7 @@ Görsel konum kestirimi (regresyon) test verisi: **300 kamera karesi** (`ornekle
   640×480 görüntüler. Her kare rastgele konum, yön (0–360°) ve yer izinde (300–500 m genişlik, ≈ 215–360 m irtifa) üretildi;
   köşelere %2 rastgele kayma (hafif eğiklik), gürültü ve JPEG (kalite 85) eklendi. Yıllar farklı olduğu için mevsim, bitki örtüsü,
   yapılaşma ve gölge farkları gerçektir; harita yılının (2021) hiçbir görüntüsü test karesi değildir.
-- **Eğitim verisiyle ilişkisi:** XFeat'in hazır ağırlıkları kullanıldı (bu bölge/veriyle eğitilmedi). Hızlandırıcı derlemesinin 8 bit
+- **Eğitim verisiyle ilişkisi:** XFeat'in hazır ağırlıkları, bu bölgeden 6–77 km uzaktaki 8 ayrı bölgenin ortofotolarıyla ince ayarlandı; test bölgesinin hiçbir görüntüsü eğitimde kullanılmadı (örtüşme %0). Hızlandırıcı derlemesinin 8 bit
   kalibrasyonu yalnız 2021 harita yılından 16 kareyle yapıldı; test yılları (2018, 2024) kalibrasyonda kullanılmadı.
 
 ## etiketler.csv
