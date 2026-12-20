@@ -6,7 +6,7 @@ Aşağı bakan kameranın görüntüsünü kartta saklı hava fotoğrafı harita
 
 İHA'lar konumlarını çoğunlukla GNSS (GPS vb.) ile bulur. GNSS sinyali karıştırılabilir (jamming), aldatılabilir (spoofing) ya da vadide, bina arasında zayıflayabilir; bu durumda İHA yerini kaybeder. Bu proje, İHA'nın altındaki araziyi kamerayla görüp önceden yüklenmiş ortofoto haritayla karşılaştırarak konumunu bağımsız olarak bulur.
 
-İşin kart üzerinde (uçta) yapılması zorunludur: uçuş sırasında internet bağlantısı yoktur ya da güvenilmezdir, konum her an gerekir (gecikme kabul edilmez) ve görüntüyü dışarı göndermek hem bant genişliği hem gizlilik açısından uygun değildir. O1 kartı uçuş kartı sınıfında, hızlandırıcılı (2×2 TOPS) ve kart üstünde yön (IMU) ve irtifa (barometre) sensörleri bulunan bir karttır; yöntem bu sensörlerden gelen kaba yön ve yükseklik bilgisini kullanır.
+İşin kart üzerinde (uçta) yapılması zorunludur: uçuş sırasında internet bağlantısı yoktur ya da güvenilmezdir, konum her an gerekir (gecikme kabul edilmez) ve görüntüyü dışarı göndermek hem bant genişliği hem gizlilik açısından uygun değildir. O1 kartı uçuş kartı sınıfında, hızlandırıcılı (2×2 TOPS) ve kart üstünde yön (IMU) ve irtifa (barometre) sensörleri bulunan bir karttır; yöntem, uçuşta bu sensörlerden gelecek kaba yön ve yükseklik bilgisini kullanacak şekilde tasarlandı. Bu sürümde sensörler canlı okunmuyor; nedeni [Donanım düzeneği](#donanım-düzeneği) bölümünde.
 
 Sistem yalnızca konum kestirimi (seyrüsefer) yapar; hedef tespiti, hedefleme ya da zarar verme amacı taşımaz.
 
@@ -14,8 +14,22 @@ Sistem yalnızca konum kestirimi (seyrüsefer) yapar; hedef tespiti, hedefleme y
 
 - **Kart:** T3 Gemstone O1 (TI AM67A).
 - **Kamera:** karta doğrudan USB-A ile bağlı aşağı bakan USB kamera (canlı demo düzeneğinde Logitech HD Pro Webcam C920). `test-seti/` ile değerlendirme kamera gerektirmez.
-- **Kart üstü sensörler:** ICM-20948 IMU (yön), LPS22DF barometre (irtifa → görüntünün yerdeki genişliği).
+- **Kart üstü sensörler (bu sürümde canlı okunmuyor):** ICM-20948 IMU (yön) ve LPS22DF barometre (irtifa → görüntünün yerdeki genişliği). Yöntem bu iki bilgiye göre tasarlandı; ayrıntı hemen aşağıda.
 - **Harita:** SWISSIMAGE ortofotosu, 2×2 km, 0,5 m/piksel; haritanın noktaları bilgisayarda bir kez çıkarılıp karta dosya olarak yüklenir.
+
+### Kart üstü sensörler neden henüz kullanılmıyor?
+
+Elimizde kartı takıp uçurabileceğimiz bir drone ya da uçak yoktu. Bu yüzden sistemi gerçek uçuşta değil, masada, kâğıda basılmış hava fotoğrafının üzerinde kamerayı gezdirerek denedik. Bu düzenekte sensörler işe yarar bir bilgi vermez: pusula odanın kuzeyini gösterir, kâğıttaki haritanın kuzeyini değil; barometre de uçuş yüksekliği içindir, kameranın kâğıda olan birkaç karışlık uzaklığını sağlıklı ölçemez.
+
+Sensörlerin yerine şunları kullandık:
+
+| Bilgi | Gerçek uçuşta | `test-seti/` ölçümünde | Masa demosunda |
+|---|---|---|---|
+| Yön | IMU (pusula) | Gerçek değere ±10° hata eklenerek benzetildi | Son kabul edilen karenin görüntüden bulunan yönü |
+| Yükseklik (yer izi) | Barometre | Gerçek değere ±%10 hata eklenerek benzetildi | Başta elle verilir, sonra görüntüden bulunan ölçekle güncellenir |
+| Önceki konum | Sistemin son bulduğu konum | Gerçek değere ±75 m hata eklenerek benzetildi | Sistemin son bulduğu konum |
+
+Dolayısıyla aşağıdaki sonuçlar gerçek uçuş sonucu değildir. Kart bir hava aracına takıldığında yön ve yükseklik bu sensörlerden okunacak; `src/konum.py` bu değerleri zaten girdi olarak aldığı için konum bulma yöntemi değişmeyecek, yalnız sensör okuma kısmı eklenecek. Finale kalırsak final aşamasındaki ilk hedefimiz, bu iki sensörün karttan canlı okunmasını eklemek ve sistemi imkân bulursak gerçek bir hava aracında denemektir.
 
 ## Kurulum ve çalıştırma
 
@@ -128,7 +142,7 @@ ilk çalıştırmada takıldı (8 ve 16 bitte; bilgisayardaki taklitte çalış�
 `src/demo.py` her kareyi değerlendirmedeki hattın aynısıyla (`src/konum.py`) kartta konumlar ve ekrana canlı çizer: solda kamera, sağda
 kartın haritası üstünde iz, son konum ve karenin yer izi. Oylar 60'ın altındaysa konum uydurmaz, "bilmiyorum" der.
 
-**Gerçek uçuştan farkları:** Masada kartın pusulası kâğıdın kuzeyini bilemez; bu yüzden yön, bir önceki kabul edilen karenin görüntüden
+**Gerçek uçuştan farkları:** Drone ya da uçağımız olmadığı için demo masada yapıldı. Masada kartın pusulası kâğıdın kuzeyini bilemez; bu yüzden yön, bir önceki kabul edilen karenin görüntüden
 bulunan yönünden alınır (başta kamera kâğıdın üst kenarına bakar). Yükseklik elle yaklaşık sabit tutulur ve bulunan ölçekten güncellenir.
 GPS olmadığı için "önceki konum" programın kendi son bulduğu konumdur; bulamadıkça belirsizlik zamanla büyür, sınırı aşınca basılı alanın
 tamamında yeniden arar (ilk kare de böyle başlar).
@@ -141,7 +155,7 @@ tamamında yeniden arar (ilk kare de böyle başlar).
 ## Bu yarışmadaki katkı
 
 Proje bu yarışma için geliştirilmiştir (Aralık 2026). Hazır olarak yalnız XFeat temel ağırlıkları ve SWISSIMAGE ortofotoları kullanıldı.
-Bu yarışmada yapılanlar: test bölgesinden bağımsız 8 İsviçre bölgesinin çok-yıllı ortofotolarıyla XFeat ince ayarı (%77,3 → %97,33); XFeat'in TIDL hızlandırıcısına uyarlanması (desteklenmeyen işlemlerin eşdeğerleriyle değiştirilmesi, eşdeğerliğin ölçülmesi, 8 bit derleme ve uçtan uca ölçüm); torch'suz son işlem hattı ve kart işlemcisi için yazılan C++/NEON son işlem + 8 bit eşleştirme çekirdeği (300 kare 545 → 141 sn); harita noktalarının önceden çıkarılıp kartta saklanması; kartın pusula/barometre bilgisini kullanan kuzey-yukarı hazırlık, sensör destekli ön eleme ve iki aşamalı oylama ve merkez düzeltmesi; "yanlış ama emin" sonuçları önleyen 60 oy güven eşiği; optik akış + XFeat birleşik canlı USB kamera demosu (`src/demo.py`) ve farklı yılların ortofotolarıyla gerçek değişim içeren test düzeneği.
+Bu yarışmada yapılanlar: test bölgesinden bağımsız 8 İsviçre bölgesinin çok-yıllı ortofotolarıyla XFeat ince ayarı (%77,3 → %97,33); XFeat'in TIDL hızlandırıcısına uyarlanması (desteklenmeyen işlemlerin eşdeğerleriyle değiştirilmesi, eşdeğerliğin ölçülmesi, 8 bit derleme ve uçtan uca ölçüm); torch'suz son işlem hattı ve kart işlemcisi için yazılan C++/NEON son işlem + 8 bit eşleştirme çekirdeği (300 kare 545 → 141 sn); harita noktalarının önceden çıkarılıp kartta saklanması; pusula/barometre bilgisine göre tasarlanan (bu sürümde benzetilmiş değerlerle ölçülen) kuzey-yukarı hazırlık, sensör destekli ön eleme ve iki aşamalı oylama ve merkez düzeltmesi; "yanlış ama emin" sonuçları önleyen 60 oy güven eşiği; optik akış + XFeat birleşik canlı USB kamera demosu (`src/demo.py`) ve farklı yılların ortofotolarıyla gerçek değişim içeren test düzeneği.
 
 ## Kullanılan yapay zekâ araçları
 
